@@ -1,0 +1,6 @@
+@import 'tailwindcss';
+
+/* Light theme only, whatever the operating system prefers. */
+:root {
+  color-scheme: light;
+}
