@@ -19,7 +19,7 @@ const payload = {
     { id: 'q1', query_text: 'best running shoes under ₹2,000', intent_type: 'price' },
   ],
   agent_2_visibility: {
-    summary: { total_queries: 2, mentioned: 1, mention_rate: 0.5, simulated: true },
+    summary: { total_queries: 2, live_queries: 0, mentioned: 1, mention_rate: 0.5, simulated: true },
     records: [
       { id: 'v1', query_id: 'q1', llm_output_snippet: '[SIMULATED] Includes Campus.', brand_mentioned: true, serp_rank: 3, evaluator: 'simulated' },
       { id: 'v2', query_id: 'q2', llm_output_snippet: '[SIMULATED] Omits Campus.', brand_mentioned: false, serp_rank: null, evaluator: 'simulated' },
@@ -36,6 +36,7 @@ const payload = {
     { id: 'a2', action_type: 'schema_patch', description: "Add to the JSON-LD of 'City-Ride Sneakers': cushioning_spec.", priority: 2, linked_evidence_id: SHOE },
     { id: 'a1', action_type: 'price_harmonization', description: "Harmonise price for 'City-Ride Sneakers': official INR 1339.00 vs marketplace INR 1199.00 (https://m.example/p).", priority: 1, linked_evidence_id: SHOE },
   ],
+  coverage: { intent_queries: 2, visibility_results: 2, products_audited: 1, product_target: 8, collection_warnings: 2 },
 }
 
 const reply = (body, status = 200) => new Response(JSON.stringify(body), { status })
@@ -73,6 +74,28 @@ async function loaded() {
 const section = (name) => within(screen.getByRole('region', { name }))
 
 describe('console', () => {
+  it('quick-fills each verified demo preset while keeping fields editable', async () => {
+    const { user, fetchMock } = setup(reply({ id: 'inv-1' }, 201), reply(payload))
+    await user.click(screen.getByRole('button', { name: 'Neeman\'s · Sneakers' }))
+    expect(screen.getByLabelText('Brand').value).toBe("Neeman's")
+    expect(screen.getByLabelText('Product category').value).toBe('Sneakers')
+    expect(screen.getByLabelText('Target Storefront URL').value).toBe('https://neemans.com/')
+
+    await user.clear(screen.getByLabelText('Brand'))
+    await user.type(screen.getByLabelText('Brand'), 'Custom Demo Brand')
+    expect(screen.getByLabelText('Brand').value).toBe('Custom Demo Brand')
+
+    await user.click(screen.getByRole('button', { name: 'boAt · Wireless Earbuds' }))
+    expect(screen.getByLabelText('Brand').value).toBe('boAt')
+    expect(screen.getByLabelText('Product category').value).toBe('Wireless Earbuds')
+    expect(screen.getByLabelText('Target Storefront URL').value).toBe('https://www.boat-lifestyle.com/')
+    await user.click(screen.getByRole('button', { name: 'Campus · Running Shoes' }))
+    expect(screen.getByLabelText('Brand').value).toBe('Campus')
+    expect(screen.getByLabelText('Product category').value).toBe('Running Shoes')
+    expect(screen.getByLabelText('Target Storefront URL').value).toBe('https://www.campusshoes.com/')
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
   it('makes no request on load and validates first', async () => {
     const { user, fetchMock } = setup()
     await submit(user, ' ', 'shoes 2', 'http://in.puma.com')
@@ -96,6 +119,44 @@ describe('console', () => {
     })
     const storefrontLink = screen.getByRole('link', { name: /https:\/\/in\.puma\.com\/shop/ })
     expect(storefrontLink.getAttribute('href')).toBe('https://in.puma.com/shop')
+  })
+
+  it('labels model-only Gemini evaluations separately from search-grounded results', async () => {
+    const modelOnlyPayload = {
+      ...payload,
+      agent_2_visibility: {
+        summary: {
+          total_queries: 2,
+          live_queries: 2,
+          grounded_queries: 1,
+          model_only_queries: 1,
+          mentioned: 1,
+          mention_rate: 0.5,
+          simulated: false,
+        },
+        records: [
+          {
+            ...payload.agent_2_visibility.records[0],
+            evaluator: 'model_only:gemini-2.5-flash-lite',
+          },
+          {
+            ...payload.agent_2_visibility.records[1],
+            evaluator: 'grounded:gemini-2.5-flash-lite',
+          },
+        ],
+      },
+    }
+    const { user } = setup(reply({ id: 'inv-1' }, 201), reply(modelOnlyPayload))
+    await submit(user)
+    await screen.findByRole('region', { name: /Schema Audit/ })
+
+    expect(screen.getByText(/1 search-grounded · 1 model-only/)).toBeTruthy()
+    expect(screen.getByText(/model recommendations, not observed search-grounded results/)).toBeTruthy()
+    const matrix = section(/Intent Analysis/)
+    expect(matrix.getByText('Model rank #3')).toBeTruthy()
+    await user.click(matrix.getByRole('button', { name: /View AI response for best running shoes under/ }))
+    expect(matrix.getByText('Model-only response')).toBeTruthy()
+    expect(matrix.getByText('Evaluated by Gemini without Google Search grounding.')).toBeTruthy()
   })
 
   it('displays competitor displacement, matrix competitors, and copyable JSON-LD patch', async () => {
@@ -171,19 +232,20 @@ describe('console', () => {
     expect(writeText).toHaveBeenCalledWith(richPayload.agent_4_actions[0].jsonld_patch)
   })
 
-  it('renders four business sections without technical text', async () => {
+  it('renders report sections without technical text', async () => {
     const { fetchMock } = await loaded()
     expect(fetchMock.mock.calls.map(([, o]) => o.method ?? 'GET')).toEqual(['POST', 'GET'])
     expect(screen.getAllByRole('region').map((r) => r.getAttribute('aria-label'))).toEqual([
+      'Audit coverage',
       'AI Share-of-Voice & Visibility Performance',
       'AI Search Intent Analysis & Matrix',
       'Official Product Catalog & Schema Audit',
       'Prioritized GEO Optimization Playbook',
     ])
     const text = document.body.textContent
-    expect(text).not.toMatch(/agent|json-?ld|cushioning_spec|schema_patch|price_harmonization|HTTP|\[SIMULATED\]|inv-1|aaaaaaaa/i)
+    expect(text).not.toMatch(/cushioning_spec|schema_patch|price_harmonization|HTTP|\[SIMULATED\]|inv-1|aaaaaaaa/i)
     expect(text).toContain('Some product pages could not be audited. (2 instances)')
-    expect(section(/Share-of-Voice/).getByText('50%')).toBeTruthy()
+    expect(section(/Share-of-Voice/).getByText('Visibility for Campus has not been measured yet.')).toBeTruthy()
     expect(screen.getByText('Simulated data')).toBeTruthy()
     const catalog = section(/Schema Audit/)
     expect(catalog.getByText('₹1,339')).toBeTruthy()
@@ -196,13 +258,12 @@ describe('console', () => {
   it('filters the matrix and expands a response', async () => {
     const { user } = await loaded()
     const matrix = section(/Intent Analysis/)
-    expect(matrix.getByText('SERP rank #3')).toBeTruthy()
+    expect(matrix.queryByText('SERP rank #3')).toBeNull() // simulated rows must not be presented as measured ranks
+    expect(matrix.getAllByText('Not evaluated')).toHaveLength(2)
     const toggle = matrix.getByRole('button', { name: /View AI response for most comfortable/ })
     const panel = document.getElementById(toggle.getAttribute('aria-controls'))
     expect(panel.hasAttribute('inert')).toBe(true)
-    await user.click(toggle)
-    expect(panel.hasAttribute('inert')).toBe(false)
-    expect(toggle.getAttribute('aria-expanded')).toBe('true')
+    expect(toggle.disabled).toBe(true)
     await user.click(matrix.getByRole('button', { name: 'Omitted' }))
     expect(matrix.queryByText(/under ₹2,000/)).toBeNull()
     await user.click(matrix.getByRole('button', { name: 'Price' }))
@@ -216,7 +277,7 @@ describe('console', () => {
     expect(cards[0].textContent).toContain('Priority 1')
     expect(cards[0].textContent).toContain('Official store: ₹1,339. Marketplace: ₹1,199.')
     expect(cards[1].textContent).toContain(
-      'Update product schema on City-Ride Sneakers to include cushioning specifications so AI search engines can better match it to comfort queries.',
+      'Update the Product JSON-LD for City-Ride Sneakers with material details and cushioning specifications.',
     )
     await user.click(within(cards[1]).getByRole('button', { name: /in catalog/ }))
     const row = section(/Schema Audit/).getByText('Missing material').closest('tr')

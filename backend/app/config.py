@@ -2,7 +2,7 @@
 from functools import lru_cache
 from typing import List
 
-from pydantic import Field
+from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -34,6 +34,10 @@ class Settings(BaseSettings):
     max_sitemaps: int = Field(6, ge=1)
     max_products: int = Field(8, ge=1)
     enable_simulated_visibility: bool = False
+    gemini_model: str = Field(
+        "gemini-2.5-flash-lite",
+        validation_alias=AliasChoices("GEMINI_MODEL", "GEO_GEMINI_MODEL"),
+    )
 
     cors_origins: List[str] = ["http://localhost:5173", "http://localhost:3000"]
 

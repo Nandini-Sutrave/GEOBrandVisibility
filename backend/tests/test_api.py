@@ -6,11 +6,13 @@ import pytest
 from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 
-from app.agents.visibility import SimulatedEvaluator
+from app.agents.evidence import EvidenceResult
+from app.agents.intent import Intent, IntentProfile
+from app.agents.visibility import Evaluation, LiveGeminiEvaluator, SimulatedEvaluator
 from app.api import investigations as routes
 from app.config import get_settings
 from app.database import dispose_engine
-from app.models import AIVisibilityRecord, IntentQuery, Investigation
+from app.models import AIVisibilityRecord, IntentQuery, Investigation, InvestigationStatus
 
 BODY = {"brand_name": "Campus", "category": "Running Shoes"}
 
@@ -27,7 +29,9 @@ def test_full_pipeline_and_dashboard(make_client):
     assert created.status_code == 201, created.text
     assert created.json()["status"] == "completed", created.json()["warnings"]
     data = client.get(created.headers["location"]).json()
-    assert len(data["agent_1_intents"]) == len(data["agent_2_visibility"]["records"]) == 11
+    assert len(data["agent_1_intents"]) == 15
+    assert data["agent_2_visibility"]["records"] == []
+    assert data["agent_2_visibility"]["summary"]["total_queries"] == 0
     assert data["agent_2_visibility"]["summary"]["simulated"] is True
     evidence = {e["product_name"]: e for e in data["agent_3_evidence"]}
     assert evidence["Runner A"]["price"] == 2999
@@ -40,6 +44,44 @@ def test_full_pipeline_and_dashboard(make_client):
     assert {a["linked_evidence_id"] for a in actions} <= {e["id"] for e in evidence.values()}
 
 
+def test_reused_intents_still_run_live_visibility_for_all_queries(make_client, monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    pillars = ["performance", "comfort", "value", "fit", "durability"]
+    profile = IntentProfile(
+        queries=[
+            Intent("{} running shoes query {}".format(pillar, i), pillar)
+            for pillar in pillars
+            for i in range(3)
+        ],
+        intent_pillars=pillars,
+        expected_attributes=["material", "cushioning"],
+    )
+    monkeypatch.setattr("app.services.pipeline.discover_intent_profile", lambda category: profile)
+    monkeypatch.setattr("app.services.pipeline.collect_official_evidence", lambda *args, **kwargs: EvidenceResult())
+    batch_sizes = []
+
+    def evaluate_batch(self, brand, queries, deadline):
+        batch_sizes.append(len(queries))
+        return [
+            (query, Evaluation("Grounded result", False, None, evaluator=self.name))
+            for query in queries
+        ]
+
+    monkeypatch.setattr(LiveGeminiEvaluator, "evaluate_batch", evaluate_batch)
+    client = make_client()
+
+    first = client.post("/api/investigations", json=BODY)
+    assert first.status_code == 201, first.text
+    second = client.post("/api/investigations", json=BODY)
+    assert second.status_code == 201, second.text
+
+    data = dashboard(client, second.json()["id"])
+    assert batch_sizes == [15, 15]
+    assert data["investigation"]["intent_profile_reused"] is True
+    assert data["agent_2_visibility"]["summary"]["total_queries"] == 15
+    assert data["agent_2_visibility"]["summary"]["simulated"] is False
+
+
 def test_site_outage_gives_partial_result(make_client):
     client = make_client(lambda request: httpx.Response(503))
     created = client.post("/api/investigations", json=BODY).json()
@@ -47,6 +89,77 @@ def test_site_outage_gives_partial_result(make_client):
     data = dashboard(client, created["id"])
     assert data["agent_3_evidence"] == [] and data["agent_4_actions"] == []
     assert "robots.txt" in data["investigation"]["warnings"][0]
+
+
+def test_dashboard_visibility_aggregates_only_successful_evaluations(make_client, db):
+    investigation = Investigation(
+        brand_name="Campus",
+        category="Running Shoes",
+        status=InvestigationStatus.PARTIAL,
+    )
+    db.add(investigation)
+    db.flush()
+    queries = [
+        IntentQuery(
+            investigation_id=investigation.id,
+            query_text="running shoes query {}".format(i),
+            intent_type="performance",
+        )
+        for i in range(4)
+    ]
+    db.add_all(queries)
+    db.flush()
+    db.add_all(
+        [
+            AIVisibilityRecord(
+                investigation_id=investigation.id,
+                query_id=queries[0].id,
+                llm_output_snippet="Campus is recommended.",
+                brand_mentioned=True,
+                evaluator="grounded:gemini-2.5-flash-lite",
+                confidence=0.9,
+            ),
+            AIVisibilityRecord(
+                investigation_id=investigation.id,
+                query_id=queries[1].id,
+                llm_output_snippet="Puma is recommended.",
+                brand_mentioned=False,
+                evaluator="model_only:gemini-2.5-flash-lite",
+                confidence=0.7,
+            ),
+            AIVisibilityRecord(
+                investigation_id=investigation.id,
+                query_id=queries[2].id,
+                llm_output_snippet="[SIMULATED] Campus is recommended.",
+                brand_mentioned=True,
+                evaluator="simulated",
+            ),
+            AIVisibilityRecord(
+                investigation_id=investigation.id,
+                query_id=queries[3].id,
+                llm_output_snippet="Evaluated via fallback.",
+                brand_mentioned=True,
+                evaluator="fallback",
+            ),
+        ]
+    )
+    db.commit()
+
+    response = make_client().get(
+        "/api/investigations/{}/dashboard".format(investigation.id)
+    )
+    assert response.status_code == 200, response.text
+    data = response.json()
+    summary = data["agent_2_visibility"]["summary"]
+    assert summary["total_queries"] == summary["live_queries"] == 2
+    assert summary["grounded_queries"] == 1
+    assert summary["model_only_queries"] == 1
+    assert summary["mentioned"] == 1
+    assert summary["mention_rate"] == 0.5
+    assert summary["mean_confidence"] == 0.8
+    assert summary["simulated"] is False
+    assert len(data["agent_2_visibility"]["records"]) == 2
+    assert data["coverage"]["visibility_results"] == 2
 
 
 def test_network_timeout_gives_partial_result(make_client):
@@ -69,7 +182,7 @@ def test_agent_crash_is_recorded(make_client, monkeypatch):
     assert details["failure_recorded"] is True
     data = dashboard(client, details["investigation_id"])
     assert data["investigation"]["status"] == "failed"
-    assert len(data["agent_1_intents"]) == 11  # earlier stage preserved
+    assert len(data["agent_1_intents"]) == 15  # earlier stage preserved
 
 
 def test_pipeline_deadline(make_client, monkeypatch):

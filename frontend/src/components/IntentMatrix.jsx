@@ -18,10 +18,13 @@ function matchesVisibility(row, filter) {
 function Status({ result }) {
   if (!result) return <Badge>Not evaluated</Badge>
   if (!result.brand_mentioned) return <Badge tone="rose">Omitted</Badge>
+  const modelOnly = result.evaluator?.startsWith('model_only:')
   return (
     <span className="inline-flex flex-wrap items-center gap-1.5">
       <Badge tone="emerald">Mentioned</Badge>
-      {result.serp_rank !== null && <Badge tone="indigo">SERP rank #{result.serp_rank}</Badge>}
+      {result.serp_rank !== null && (
+        <Badge tone="indigo">{modelOnly ? 'Model rank' : 'SERP rank'} #{result.serp_rank}</Badge>
+      )}
     </span>
   )
 }
@@ -29,6 +32,7 @@ function Status({ result }) {
 function QueryRow({ row, open, onToggle }) {
   const panelId = `answer-${row.id}`
   const simulated = row.result?.evaluator === 'simulated'
+  const modelOnly = row.result?.evaluator?.startsWith('model_only:')
   // The label above the text already says it is simulated.
   const answer = row.result?.llm_output_snippet.replace(/^\[SIMULATED\]\s*/, '')
   const competitors = row.result?.competitors_mentioned ?? []
@@ -77,9 +81,14 @@ function QueryRow({ row, open, onToggle }) {
               <div className="mx-6 mb-4 space-y-2.5 rounded-xl border border-slate-200/80 bg-slate-50 px-4 py-3">
                 <div>
                   <p className="text-xs font-semibold tracking-wide text-slate-500 uppercase">
-                    {simulated ? 'Simulated AI response' : 'AI response'}
+                    {simulated ? 'Simulated AI response' : modelOnly ? 'Model-only response' : 'AI response'}
                   </p>
                   <p className="mt-1 text-sm break-words text-slate-700">{answer}</p>
+                  {modelOnly && (
+                    <p className="mt-1 text-xs text-amber-800">
+                      Evaluated by Gemini without Google Search grounding.
+                    </p>
+                  )}
                 </div>
                 {competitors.length > 0 && (
                   <div>
@@ -103,7 +112,7 @@ function QueryRow({ row, open, onToggle }) {
                 )}
                 {row.result && (
                   <p className="text-xs text-slate-500">
-                    Confidence: {Math.round((row.result.confidence ?? 0) * 100)}% · {simulated ? 'simulated result' : 'live grounded result'}
+                    Confidence: {Math.round((row.result.confidence ?? 0) * 100)}% · {simulated ? 'simulated result' : modelOnly ? 'live model-only result' : 'live grounded result'}
                   </p>
                 )}
                 {citedUrls.length > 0 && (

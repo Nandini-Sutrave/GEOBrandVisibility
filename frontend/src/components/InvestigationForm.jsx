@@ -2,7 +2,12 @@ import { useState } from 'react'
 import Spinner from './Spinner.jsx'
 
 // Mirrors the backend registry (app/services/brands.py). The server has the final say.
-const BRAND_SUGGESTIONS = ['Campus', 'Bata', 'Puma', 'Decathlon', 'Woodland', 'Keen']
+const BRAND_SUGGESTIONS = ['Campus', 'Bata', 'Puma', 'Decathlon', 'Woodland', 'Keen', "Neeman's", 'boAt']
+const DEMO_PRESETS = [
+  { label: 'Campus · Running Shoes', brandName: 'Campus', category: 'Running Shoes', targetUrl: 'https://www.campusshoes.com/' },
+  { label: "Neeman's · Sneakers", brandName: "Neeman's", category: 'Sneakers', targetUrl: 'https://neemans.com/' },
+  { label: 'boAt · Wireless Earbuds', brandName: 'boAt', category: 'Wireless Earbuds', targetUrl: 'https://www.boat-lifestyle.com/' },
+]
 // Mirrors the backend's category rule so mistakes are caught before a request.
 const CATEGORY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9 '&+/-]*$/
 
@@ -72,12 +77,37 @@ export default function InvestigationForm({ onSubmit, busy }) {
     if (Object.keys(found).length === 0) onSubmit(trimmed)
   }
 
+  function applyPreset(preset) {
+    setValues({
+      brandName: preset.brandName,
+      category: preset.category,
+      targetUrl: preset.targetUrl,
+    })
+    setErrors({})
+  }
+
   return (
     <form
       onSubmit={handleSubmit}
       noValidate
       className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-[1fr_1fr_1.35fr_auto] lg:items-start"
     >
+      <div className="sm:col-span-2 lg:col-span-4">
+        <p className="mb-1.5 text-xs font-medium text-slate-500">Quick-fill demo presets</p>
+        <div role="group" aria-label="Verified demo presets" className="flex flex-wrap gap-2">
+          {DEMO_PRESETS.map((preset) => (
+            <button
+              key={preset.brandName}
+              type="button"
+              onClick={() => applyPreset(preset)}
+              disabled={busy}
+              className="rounded-full border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-700 hover:border-indigo-300 hover:bg-indigo-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {preset.label}
+            </button>
+          ))}
+        </div>
+      </div>
       <Field
         id="brand_name"
         label="Brand"

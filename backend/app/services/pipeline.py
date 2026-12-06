@@ -73,7 +73,21 @@ def run_pipeline(
             .order_by(Investigation.created_at.desc())
             .limit(1)
         ).first()
-        if prior and 45 <= len(prior.intent_queries) <= 50 and len(prior.intent_pillars or []) == 5 and prior.expected_attributes:
+        prior_query_counts = (
+            {
+                pillar: sum(query.intent_type == pillar for query in prior.intent_queries)
+                for pillar in (prior.intent_pillars or [])
+            }
+            if prior
+            else {}
+        )
+        if (
+            prior
+            and len(prior.intent_queries) == 15
+            and len(prior.intent_pillars or []) == 5
+            and all(count == 3 for count in prior_query_counts.values())
+            and prior.expected_attributes
+        ):
             prior_pillars = prior.intent_pillars or sorted({q.intent_type for q in prior.intent_queries})
             profile = IntentProfile(
                 queries=[Intent(q.query_text, q.intent_type) for q in prior.intent_queries],
@@ -86,9 +100,11 @@ def run_pipeline(
         investigation.expected_attributes = list(profile.expected_attributes)
         investigation.intent_pillars = list(profile.intent_pillars)
         db.commit()
+        api_key = os.getenv("GEMINI_API_KEY", "").strip()
         if evaluator is None:
-            if os.getenv("GEMINI_API_KEY", "").strip():
+            if api_key:
                 evaluator = LiveGeminiEvaluator(
+                    api_key=api_key,
                     category=category,
                     expected_attributes=profile.expected_attributes,
                 )
@@ -133,7 +149,7 @@ def run_pipeline(
             )
         db.add_all(visibility)
         db.commit()
-        if evaluator is not None and not any(row.evaluator == "simulated" for row in visibility) and len(visibility) < len(queries):
+        if api_key and isinstance(evaluator, LiveGeminiEvaluator) and len(visibility) < len(queries):
             pipeline_warnings.append("Live visibility evaluation was incomplete; unavailable queries were left unmeasured.")
 
         stage = "agent_3_evidence"
@@ -169,9 +185,10 @@ def run_pipeline(
             )
         )
         investigation.discovery_diagnostics = collected.diagnostics
-        investigation.warnings = (pipeline_warnings + collected.warnings)[:50]
+        all_warnings = pipeline_warnings + collected.warnings
+        investigation.warnings = all_warnings[:50]
         investigation.status = (
-            InvestigationStatus.PARTIAL if collected.warnings else InvestigationStatus.COMPLETED
+            InvestigationStatus.PARTIAL if all_warnings else InvestigationStatus.COMPLETED
         )
         db.commit()
         return investigation

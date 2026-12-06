@@ -203,7 +203,11 @@ def test_dynamic_intent_and_attribute_discovery_for_any_category(monkeypatch):
     profile = discover_intent_profile("gaming laptops")
     assert len(profile.intent_pillars) == 5
     assert profile.expected_attributes == ["processor", "ram", "battery_life", "display_size"]
-    assert 45 <= len(profile.queries) <= 50 or len(profile.queries) == 45
+    assert len(profile.queries) == 15
+    assert all(
+        sum(q.intent_type == pillar for q in profile.queries) == 3
+        for pillar in profile.intent_pillars
+    )
     assert all(q.intent_type in profile.intent_pillars for q in profile.queries)
 
 
@@ -690,7 +694,7 @@ def test_discover_falls_through_to_search_grounding_and_sets_audit_labels(monkey
     assert res.records[0].schema_audit_labels["cushioning_spec"] == "Missing cushioning"
 
 
-def test_live_gemini_evaluator_retries_on_429_and_503_with_max_workers_2(monkeypatch):
+def test_live_gemini_evaluator_retries_and_spaces_five_query_batches(monkeypatch):
     from app.agents import visibility as visibility_mod
 
     sleep_calls = []
@@ -739,8 +743,8 @@ def test_live_gemini_evaluator_retries_on_429_and_503_with_max_workers_2(monkeyp
     ]
     results = evaluator.evaluate_batch("Campus", queries_6, Deadline(10))
     assert len(results) == 6
-    assert attempts["count"] == 3
-    assert sleep_calls == [1.0, 2.5]
+    assert attempts["count"] == 4
+    assert sleep_calls == [1.0, 1.5]
 
 
 def test_diagnostics_tailors_recommendations_per_product_without_aggregation():
@@ -810,14 +814,16 @@ def test_live_gemini_evaluator_stratified_without_fabricating_visibility(monkeyp
     assert "cushioning" in first_ev.omission_reason
 
 
-def test_live_gemini_evaluator_uses_google_search_and_evaluates_all_45_queries(monkeypatch):
+def test_live_gemini_evaluator_uses_google_search_and_batches_all_15_queries(monkeypatch):
     from app.agents import visibility as visibility_mod
 
     captured_configs = []
+    captured_contents = []
 
     class FakeModels:
         def generate_content(self, model, contents, config):
             captured_configs.append(config)
+            captured_contents.append(contents)
             chunk = type(
                 "Chunk",
                 (),
@@ -868,14 +874,85 @@ def test_live_gemini_evaluator_uses_google_search_and_evaluates_all_45_queries(m
         for cfg in captured_configs
     )
 
-    queries_45 = [
+    queries_15 = [
         IntentQuery(id=uuid.uuid4(), query_text=f"q-{pillar}-{i}", intent_type=pillar)
         for pillar in ["discovery", "price_value", "battery_life", "use_case", "comparison"]
-        for i in range(9)
+        for i in range(3)
     ]
-    results = evaluator.evaluate_batch("SoundCore", queries_45, Deadline(10))
-    assert len(results) == 45
+    results = evaluator.evaluate_batch("SoundCore", queries_15, Deadline(10))
+    assert len(results) == 15
+    batch_prompts = captured_contents[1:]
+    assert len(batch_prompts) == 3
+    assert all(
+        len(prompt.split("Queries:\n", 1)[1].splitlines()) == 5
+        for prompt in batch_prompts
+    )
     assert all(ev.cited_urls == ["https://www.amazon.in/dp/B09XS7JWHH"] for _, ev in results)
+
+
+def test_gemini_model_default_and_environment_override(monkeypatch):
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
+    monkeypatch.delenv("GEO_GEMINI_MODEL", raising=False)
+    assert Settings(_env_file=None).gemini_model == "gemini-2.5-flash-lite"
+
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-test-override")
+    assert Settings(_env_file=None).gemini_model == "gemini-test-override"
+    evaluator = LiveGeminiEvaluator(api_key="test-key")
+    assert evaluator.model_name == "gemini-test-override"
+
+
+def test_grounding_quota_429_retries_same_batch_without_search(monkeypatch):
+    from app.agents import visibility as visibility_mod
+
+    requests = []
+
+    class FakeModels:
+        def generate_content(self, model, contents, config):
+            requests.append((model, contents, config))
+            if config.tools:
+                raise RuntimeError("429 RESOURCE_EXHAUSTED: Google Search grounding quota is unavailable")
+            return type(
+                "Response",
+                (),
+                {
+                    "text": json.dumps(
+                        {
+                            "results": [
+                                {
+                                    "index": index,
+                                    "recommended_brands": ["Campus", "Puma"],
+                                    "recommendation_snippet": "Campus and Puma are recommended.",
+                                    "attribute_drivers": "Comfort and value.",
+                                }
+                                for index in range(5)
+                            ]
+                        }
+                    )
+                },
+            )()
+
+    class FakeClient:
+        def __init__(self, api_key):
+            self.models = FakeModels()
+
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-2.5-flash-lite")
+    monkeypatch.setattr(visibility_mod.genai, "Client", FakeClient)
+    evaluator = LiveGeminiEvaluator(api_key="test-key", category="running shoes")
+    queries = [
+        IntentQuery(id=uuid.uuid4(), query_text=f"running shoes query {i}", intent_type="comfort")
+        for i in range(5)
+    ]
+
+    results = evaluator.evaluate_batch("Campus", queries, Deadline(10))
+
+    assert len(requests) == 2
+    assert requests[0][0] == requests[1][0] == "gemini-2.5-flash-lite"
+    assert requests[0][2].tools and not requests[1][2].tools
+    assert all(query.query_text in requests[0][1] and query.query_text in requests[1][1] for query in queries)
+    assert "without live search" in requests[1][1]
+    assert len(results) == 5
+    assert all(result.evaluator.startswith("model_only:") for _, result in results)
+    assert all(not result.cited_urls for _, result in results)
 
 
 def test_live_gemini_evaluator_uses_declared_response_schema(monkeypatch):
@@ -909,7 +986,7 @@ def test_live_gemini_evaluator_uses_declared_response_schema(monkeypatch):
 
     payload = evaluator._call_gemini("cushioned running shoes")
 
-    assert captured["model"] == "gemini-3.5-flash-lite"
+    assert captured["model"] == "gemini-2.5-flash-lite"
     assert captured["schema"] is visibility_mod._LiveVisibilityResponse
     assert captured["tools"] and getattr(captured["tools"][0], "google_search", None) is not None
     assert payload["recommended_brands"] == ["Campus"]

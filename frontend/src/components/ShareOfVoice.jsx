@@ -61,7 +61,13 @@ function Metric({ label, value, context }) {
 }
 
 export default function ShareOfVoice({ brand, summary, performance, displacement }) {
-  const { total_queries: total, mentioned, mention_rate: rate, simulated } = summary
+  const {
+    total_queries: total,
+    mentioned,
+    mention_rate: rate,
+    simulated,
+    model_only_queries: modelOnlyQueries = 0,
+  } = summary
   const omitted = total - mentioned
   const topCompetitors = displacement?.topCompetitors ?? []
   const displacementSummary = displacement?.summary ?? null
@@ -71,7 +77,9 @@ export default function ShareOfVoice({ brand, summary, performance, displacement
     <Card
       title="AI Share-of-Voice & Visibility Performance"
       description={performanceSummary(brand, performance)}
-      aside={simulated && <Badge tone="amber">Simulated data</Badge>}
+      aside={simulated
+        ? <Badge tone="amber">Simulated data</Badge>
+        : modelOnlyQueries > 0 && <Badge tone="amber">Includes model-only results</Badge>}
     >
       {simulated || total === 0 ? (
         <div className="m-6 rounded-xl border border-amber-200 bg-amber-50 px-5 py-4 text-sm text-amber-950">
@@ -145,6 +153,7 @@ export default function ShareOfVoice({ brand, summary, performance, displacement
         Share-of-Voice here is the share of analyzed queries that mention {brand}. It does not compare
         against competitor mentions.
         {simulated && ' Synthetic data is not a measurement and is excluded from recommendations.'}
+        {modelOnlyQueries > 0 && ` ${modelOnlyQueries} successful query evaluations used Gemini without Google Search; these are model recommendations, not observed search-grounded results.`}
       </p>
     </Card>
   )

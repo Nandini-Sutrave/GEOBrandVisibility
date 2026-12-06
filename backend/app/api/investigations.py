@@ -14,6 +14,10 @@ from sqlalchemy.orm import Session, selectinload
 from app.config import Settings, get_settings
 from app.database import get_db
 from app.errors import CapacityError, NotFoundError
+from app.agents.visibility import (
+    is_search_grounded_evaluation,
+    is_successful_evaluation,
+)
 from app.models import Investigation, InvestigationStatus
 from app.schemas import (
     DashboardOut,
@@ -95,7 +99,8 @@ def get_dashboard(
     if inv is None:
         raise NotFoundError("Investigation not found.")
 
-    records = inv.visibility_records
+    all_records = inv.visibility_records
+    records = [record for record in all_records if is_successful_evaluation(record)]
     mentioned = sum(1 for r in records if r.brand_mentioned)
     unfinished = inv.status in (InvestigationStatus.PENDING, InvestigationStatus.RUNNING)
     age = datetime.now(timezone.utc) - inv.created_at
@@ -119,12 +124,23 @@ def get_dashboard(
     previous = db.scalars(previous_stmt).first()
     previous_summary = None
     if previous:
-        prev_mentions = sum(1 for row in previous.visibility_records if row.brand_mentioned)
-        prev_total = len(previous.visibility_records)
+        previous_records = [
+            row for row in previous.visibility_records if is_successful_evaluation(row)
+        ]
+        prev_mentions = sum(1 for row in previous_records if row.brand_mentioned)
+        prev_total = len(previous_records)
         current_queries = {q.query_text for q in inv.intent_queries}
         prior_queries = {q.query_text for q in previous.intent_queries}
-        current_live = bool(records) and len(records) == len(inv.intent_queries) and all(r.evaluator != "simulated" for r in records)
-        prior_live = bool(previous.visibility_records) and len(previous.visibility_records) == len(previous.intent_queries) and all(r.evaluator != "simulated" for r in previous.visibility_records)
+        current_live = (
+            len(records) == len(inv.intent_queries)
+            and bool(records)
+            and all(is_search_grounded_evaluation(row) for row in records)
+        )
+        prior_live = (
+            len(previous_records) == len(previous.intent_queries)
+            and bool(previous_records)
+            and all(is_search_grounded_evaluation(row) for row in previous_records)
+        )
         if current_live and prior_live and current_queries == prior_queries:
             previous_summary = PreviousRunSummary(
                 id=previous.id,
@@ -144,8 +160,17 @@ def get_dashboard(
                 total_queries=len(records),
                 mentioned=mentioned,
                 mention_rate=round(mentioned / len(records), 3) if records else None,
-                simulated=any(r.evaluator == "simulated" for r in records),
-                live_queries=sum(1 for r in records if r.evaluator != "simulated"),
+                simulated=not records and any(
+                    "simulated" in str(row.evaluator or "").lower()
+                    for row in all_records
+                ),
+                live_queries=len(records),
+                grounded_queries=sum(
+                    1 for record in records if is_search_grounded_evaluation(record)
+                ),
+                model_only_queries=sum(
+                    1 for record in records if not is_search_grounded_evaluation(record)
+                ),
                 mean_confidence=round(sum(r.confidence or 0 for r in records) / len(records), 2) if records else 0.0,
             ),
             records=records,

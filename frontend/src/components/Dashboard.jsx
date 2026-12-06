@@ -108,7 +108,17 @@ export default function Dashboard({ data, onRefresh }) {
       <section aria-label="Audit coverage" className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
         {[
           ['Intent set', `${coverage.intent_queries}`, investigation.intent_profile_reused ? 'stable query set reused from prior audit' : 'consumer queries generated'],
-          ['Live visibility', `${visibility.summary.live_queries} / ${coverage.intent_queries}`, visibility.summary.simulated ? 'preview data; not used as a finding' : 'queries measured with live search grounding'],
+          [
+            'Live visibility',
+            `${visibility.summary.live_queries} / ${coverage.intent_queries}`,
+            visibility.summary.simulated
+              ? 'preview data; not used as a finding'
+              : visibility.summary.live_queries === 0
+                ? 'no successful live query evaluations'
+              : visibility.summary.model_only_queries > 0
+                ? `${visibility.summary.grounded_queries} search-grounded · ${visibility.summary.model_only_queries} model-only (no live search)`
+                : 'queries measured with live search grounding',
+          ],
           ['Product evidence', `${coverage.products_audited} / ${coverage.product_target}`, `${coverage.collection_warnings} coverage notes · pages confirmed for the requested category`],
         ].map(([label, value, detail]) => (
           <div key={label} className="rounded-xl border border-slate-200/80 bg-white px-4 py-3 shadow-sm">

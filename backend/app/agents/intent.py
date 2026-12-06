@@ -1,7 +1,7 @@
 """Agent 1: Dynamic LLM-powered consumer intent & attribute discovery.
 
 Uses a single structured Gemini API call to analyze any product category, derive
-5 category-specific intent pillars, generate 45-50 unbranded consumer search queries,
+5 category-specific intent pillars, generate 15 unbranded consumer search queries,
 and identify the key physical/functional buyer attributes for downstream auditing.
 """
 import json
@@ -46,7 +46,7 @@ class _IntentDiscoveryBatch(BaseModel):
         description="4 to 6 key physical or functional product specification attributes (snake_case) expected by buyers."
     )
     queries: List[_GeneratedQuery] = Field(
-        description="45 to 50 unbranded consumer search queries distributed evenly across the 5 intent_pillars."
+        description="Exactly 15 unbranded consumer search queries: exactly 3 for each of the 5 intent_pillars."
     )
 
 
@@ -63,7 +63,7 @@ def _generate_via_gemini(category: str, api_key: str) -> IntentProfile:
     TASKS:
     1. Define exactly 5 distinct buying-intent pillars (`intent_pillars`, lowercase snake_case) tailored specifically to how shoppers evaluate '{category}' (for example, performance/specs, build/material, pricing/value, use-case fit, comparisons — adapted specifically to '{category}').
     2. Identify 4 to 6 key physical or functional attributes (`expected_attributes`, lowercase snake_case) that buyers and AI search engines expect to see on '{category}' product pages (e.g., processor, battery_life, capacity, wattage, material, dimensions, warranty).
-    3. Generate 45 to 50 distinct, realistic, UNBRANDED consumer search queries (~9-10 per pillar) that shoppers enter into Google, ChatGPT, or Perplexity when researching '{category}' in India.
+    3. Generate exactly 3 distinct, highly realistic, UNBRANDED consumer search queries for each of the 5 intent pillars (15 total) that shoppers enter into Google, ChatGPT, or Perplexity when researching '{category}' in India.
 
     CRITICAL RULES:
     - NEVER mention any specific brand name in any query.
@@ -128,12 +128,12 @@ def _generate_via_gemini(category: str, api_key: str) -> IntentProfile:
     buckets = {pillar: [] for pillar in pillars}
     for query in results:
         buckets.setdefault(query.intent_type, []).append(query)
-    max_per_pillar = max(1, (50 + max(1, len(pillars)) - 1) // max(1, len(pillars)))
+    max_per_pillar = 3
     for pillar in pillars:
         balanced.extend(buckets.get(pillar, [])[:max_per_pillar])
 
     return IntentProfile(
-        queries=balanced[:50],
+        queries=balanced[:15],
         intent_pillars=pillars,
         expected_attributes=attributes,
     )
@@ -147,56 +147,26 @@ def _combinatorial_fallback(category: str) -> IntentProfile:
             f"best {c} brands in India",
             f"top rated {c} available online India",
             f"most popular {c} in India right now",
-            f"recommended {c} for beginners India",
-            f"which {c} should I buy online in India",
-            f"best overall {c} this year India",
-            f"top reviewed {c} on Indian e-commerce stores",
-            f"latest {c} models launched in India",
-            f"reliable {c} brands with service support India",
         ],
         "price_value": [
             f"best budget {c} in India",
             f"value for money {c} under ₹2,000 in India",
             f"best {c} under ₹5,000 in India",
-            f"best {c} under ₹10,000 in India",
-            f"mid range {c} worth buying in India",
-            f"affordable {c} with good quality India",
-            f"premium vs budget {c} price comparison India",
-            f"best {c} deals online India",
-            f"entry level {c} price in India",
         ],
         "specs_performance": [
             f"key features to check before buying {c}",
             f"high performance {c} specifications compared",
             f"most durable {c} build quality India",
-            f"best {c} materials and construction",
-            f"lightweight and compact {c} options India",
-            f"heavy duty {c} for daily use",
-            f"long lasting {c} with strong warranty India",
-            f"best {c} specs for everyday reliability",
-            f"top rated {c} engineering and design",
         ],
         "use_case": [
             f"best {c} for daily home and office use",
             f"best {c} for travel and portability",
             f"best {c} for students and professionals India",
-            f"all weather {c} suitable for Indian conditions",
-            f"best {c} for heavy daily usage",
-            f"compact {c} for small apartments India",
-            f"best {c} for gifting in India",
-            f"versatile {c} for indoor and outdoor use",
-            f"easy maintenance {c} for regular use",
         ],
         "comparison": [
             f"compare top Indian and global {c} brands",
             f"budget vs flagship {c} feature comparison",
             f"online vs retail store buying guide for {c}",
-            f"top 5 {c} options ranked by buyer reviews",
-            f"which brand offers best after sales service for {c}",
-            f"standard vs pro {c} model differences",
-            f"best {c} alternatives compared India",
-            f"pros and cons of popular {c} specifications",
-            f"how to choose the right {c} size and capacity",
         ],
     }
     queries = [
@@ -217,10 +187,14 @@ def discover_intent_profile(category: str) -> IntentProfile:
         try:
             profile = _generate_via_gemini(category, api_key)
             counts = {pillar: sum(q.intent_type == pillar for q in profile.queries) for pillar in profile.intent_pillars}
-            if 45 <= len(profile.queries) <= 50 and len(profile.intent_pillars) == 5 and all(counts.values()):
+            if (
+                len(profile.queries) == 15
+                and len(profile.intent_pillars) == 5
+                and all(count == 3 for count in counts.values())
+            ):
                 return profile
             logger.warning(
-                "Gemini returned too few intents (%d); using category-agnostic fallback.",
+                "Gemini returned an incomplete 15-query intent profile (%d); using category-agnostic fallback.",
                 len(profile.queries),
             )
         except Exception as exc:

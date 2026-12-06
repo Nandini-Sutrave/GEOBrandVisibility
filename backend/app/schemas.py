@@ -99,6 +99,8 @@ class VisibilitySummary(BaseModel):
     mention_rate: Optional[float]
     simulated: bool
     live_queries: int = 0
+    grounded_queries: int = 0
+    model_only_queries: int = 0
     mean_confidence: float = 0.0
 
 

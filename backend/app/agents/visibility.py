@@ -1,4 +1,4 @@
-"""Agent 2: Live Google-Search-grounded LLM visibility evaluator with simulated fallback."""
+"""Agent 2: Live search-grounded visibility evaluation with quota-aware model-only fallback."""
 import hashlib
 import json
 import logging
@@ -14,6 +14,7 @@ from google import genai
 from google.genai import types
 from pydantic import BaseModel, Field
 
+from app.config import Settings
 from app.services.deadline import Deadline
 
 logger = logging.getLogger("geo.visibility")
@@ -29,6 +30,63 @@ class Evaluation:
     cited_urls: List[str] = field(default_factory=list)
     confidence: float = 0.0
     evaluator: str = "simulated"
+
+
+_UNSUCCESSFUL_EVALUATOR_MARKERS = (
+    "simulated",
+    "fallback",
+    "unavailable",
+    "unevaluated",
+    "un_evaluated",
+    "not_evaluated",
+    "unmeasured",
+    "not_measured",
+    "failed",
+    "error",
+)
+_UNSUCCESSFUL_SNIPPET_MARKERS = (
+    "evaluated via fallback",
+    "not evaluated",
+    "evaluation failed",
+    "evaluation unavailable",
+)
+
+
+def is_successful_evaluation(record: Any) -> bool:
+    """Return whether a persisted visibility row contains a real evaluation."""
+    evaluator = (
+        str(getattr(record, "evaluator", "") or "")
+        .strip()
+        .lower()
+        .replace("-", "_")
+        .replace(" ", "_")
+    )
+    snippet = str(getattr(record, "llm_output_snippet", "") or "").strip().lower()
+    if not evaluator or not snippet:
+        return False
+    if any(marker in evaluator for marker in _UNSUCCESSFUL_EVALUATOR_MARKERS):
+        return False
+    if any(marker in snippet for marker in _UNSUCCESSFUL_SNIPPET_MARKERS):
+        return False
+    return True
+
+
+def is_search_grounded_evaluation(record: Any) -> bool:
+    """Identify grounded rows while treating legacy Gemini model names as grounded."""
+    evaluator = (
+        str(getattr(record, "evaluator", "") or "")
+        .strip()
+        .lower()
+        .replace("-", "_")
+        .replace(" ", "_")
+    )
+    if evaluator.startswith("grounded:"):
+        return True
+    if evaluator.startswith("model_only:") or any(
+        marker in evaluator for marker in ("ungrounded", "no_search", "without_search")
+    ):
+        return False
+    return evaluator.startswith("gemini_")
 
 
 class VisibilityEvaluator(Protocol):
@@ -155,7 +213,15 @@ def _is_retryable_quota_error(exc: Exception) -> bool:
     )
 
 
-def _retry_with_backoff(fn, deadline: Optional[Deadline] = None):
+def _is_resource_exhausted_error(exc: Exception) -> bool:
+    code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    message = str(exc).lower()
+    return str(code) == "429" or "429" in message or "resource_exhausted" in message
+
+
+def _retry_with_backoff(
+    fn, deadline: Optional[Deadline] = None, stop_on_resource_exhausted: bool = False
+):
     delays = (1.0, 2.5)
     for attempt in range(len(delays) + 1):
         if deadline is not None:
@@ -163,6 +229,8 @@ def _retry_with_backoff(fn, deadline: Optional[Deadline] = None):
         try:
             return fn()
         except Exception as exc:
+            if stop_on_resource_exhausted and _is_resource_exhausted_error(exc):
+                raise
             if not _is_retryable_quota_error(exc) or attempt >= len(delays):
                 raise
             wait = delays[attempt]
@@ -178,7 +246,7 @@ def _retry_with_backoff(fn, deadline: Optional[Deadline] = None):
 
 
 class LiveGeminiEvaluator:
-    name = "gemini-3.5-flash-lite"
+    name = "gemini-2.5-flash-lite"
 
     def __init__(
         self,
@@ -189,46 +257,65 @@ class LiveGeminiEvaluator:
     ) -> None:
         raw_key = os.getenv("GEMINI_API_KEY", "") if api_key is None else api_key
         self._api_key = raw_key.strip()
+        self.model_name = (
+            os.getenv("GEMINI_MODEL", "").strip()
+            or Settings().gemini_model.strip()
+            or "gemini-2.5-flash-lite"
+        )
+        self.name = self.model_name
         self._max_workers = max(1, max_workers)
         self._category = category.strip()
         self._expected_attributes = [a.replace("_", " ") for a in expected_attributes if a]
+        self._last_batch_grounded = True
         if not self._api_key:
             self.name = "unavailable"
 
     def _generate_grounded_json(
-        self, prompt: str, schema: Any, deadline: Optional[Deadline] = None
+        self,
+        prompt: str,
+        schema: Any,
+        deadline: Optional[Deadline] = None,
+        use_search: bool = True,
+        stop_on_resource_exhausted: bool = False,
     ) -> Tuple[dict, List[str]]:
         client = genai.Client(api_key=self._api_key)
-        model_name = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
         def _invoke(use_schema: bool):
+            config_options = {"temperature": 0.2}
+            if use_search:
+                config_options["tools"] = [{"google_search": {}}]
             if use_schema:
+                config_options["response_mime_type"] = "application/json"
+                config_options["response_schema"] = schema
                 return client.models.generate_content(
-                    model=model_name,
+                    model=self.model_name,
                     contents=prompt,
-                    config=types.GenerateContentConfig(
-                        tools=[{"google_search": {}}],
-                        response_mime_type="application/json",
-                        response_schema=schema,
-                        temperature=0.2,
-                    ),
+                    config=types.GenerateContentConfig(**config_options),
                 )
+            if use_search:
+                config_options.pop("response_mime_type", None)
+                config_options.pop("response_schema", None)
             return client.models.generate_content(
-                model=model_name,
+                model=self.model_name,
                 contents=prompt + "\n\nRespond ONLY with valid JSON (no markdown fences).",
-                config=types.GenerateContentConfig(
-                    tools=[{"google_search": {}}],
-                    temperature=0.2,
-                ),
+                config=types.GenerateContentConfig(**config_options),
             )
 
         try:
-            response = _retry_with_backoff(lambda: _invoke(True), deadline=deadline)
+            response = _retry_with_backoff(
+                lambda: _invoke(True),
+                deadline=deadline,
+                stop_on_resource_exhausted=stop_on_resource_exhausted and use_search,
+            )
         except Exception as exc:
             msg = str(exc).lower()
             if not any(tok in msg for tok in ("response_schema", "response_mime_type", "json", "controlled")):
                 raise
-            response = _retry_with_backoff(lambda: _invoke(False), deadline=deadline)
+            response = _retry_with_backoff(
+                lambda: _invoke(False),
+                deadline=deadline,
+                stop_on_resource_exhausted=stop_on_resource_exhausted and use_search,
+            )
         payload = _parse_json_text(getattr(response, "text", "") or "{}")
         cited_urls = _extract_grounding_urls(response)
         return payload, cited_urls
@@ -257,6 +344,7 @@ class LiveGeminiEvaluator:
     def _call_gemini_batch(
         self, queries: Sequence[Any], deadline: Optional[Deadline] = None
     ) -> Tuple[Dict[int, dict], List[str]]:
+        self._last_batch_grounded = True
         category_label = self._category or "consumer product"
         attrs_hint = (
             ", ".join(self._expected_attributes)
@@ -265,16 +353,38 @@ class LiveGeminiEvaluator:
         )
         numbered = "\n".join(f"{idx}. {q.query_text}" for idx, q in enumerate(queries))
         prompt = (
-            f"You are an Indian AI search engine using Google Search to answer shopper queries for '{category_label}'.\n"
+            f"You are an Indian AI search engine using Google Search for shopper queries in '{category_label}'.\n"
             f"Evaluate EACH consumer query below and return JSON `{{\"results\": [...]}}` with one entry per `index`:\n"
             f"- `recommended_brands`: top 3-5 brands in India for '{category_label}', in rank order\n"
             "- `recommendation_snippet`: concise 1-2 sentence answer naming those brands\n"
             f"- `attribute_drivers`: key product attributes ({attrs_hint}) and published specs that drove recommendations.\n\n"
             f"Queries:\n{numbered}"
         )
-        payload, cited_urls = self._generate_grounded_json(
-            prompt, _BatchVisibilityResponse, deadline=deadline
-        )
+        try:
+            payload, cited_urls = self._generate_grounded_json(
+                prompt,
+                _BatchVisibilityResponse,
+                deadline=deadline,
+                stop_on_resource_exhausted=True,
+            )
+            self._last_batch_grounded = True
+        except Exception as exc:
+            if not _is_resource_exhausted_error(exc):
+                raise
+            logger.warning(
+                "Google Search grounding quota exhausted; retrying this batch without Search."
+            )
+            self._last_batch_grounded = False
+            prompt = prompt.replace(
+                "using Google Search",
+                "answering from model knowledge without live search",
+            )
+            payload, cited_urls = self._generate_grounded_json(
+                prompt,
+                _BatchVisibilityResponse,
+                deadline=deadline,
+                use_search=False,
+            )
         by_index: Dict[int, dict] = {}
         for item in payload.get("results", []):
             if isinstance(item, dict) and "index" in item:
@@ -282,7 +392,12 @@ class LiveGeminiEvaluator:
         return by_index, cited_urls
 
     def _build_evaluation(
-        self, brand: str, query: str, payload: dict, default_cited_urls: Sequence[str] = ()
+        self,
+        brand: str,
+        query: str,
+        payload: dict,
+        default_cited_urls: Sequence[str] = (),
+        evaluator_name: Optional[str] = None,
     ) -> Evaluation:
         raw_brands = [
             str(b).strip()
@@ -323,7 +438,7 @@ class LiveGeminiEvaluator:
             omission_reason=omission_reason,
             cited_urls=cited_urls,
             confidence=0.9 if cited_urls else 0.6,
-            evaluator=self.name,
+            evaluator=evaluator_name or "grounded:{}".format(self.model_name),
         )
 
     def evaluate(self, brand: str, query: str) -> Optional[Evaluation]:
@@ -346,7 +461,7 @@ class LiveGeminiEvaluator:
             return []
 
         # Respect per-instance monkeypatched _call_gemini in unit tests while still covering 100% of queries.
-        if "_call_gemini" in self.__dict__ or len(queries) <= 5:
+        if "_call_gemini" in self.__dict__:
             results = []
             workers = min(self._max_workers, len(queries))
             with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -361,36 +476,34 @@ class LiveGeminiEvaluator:
                     results.append((q, evaluation))
             return results
 
-        # Group into concurrent pillar/size chunks (max 10 queries per chunk) so all 45-50 queries finish fast.
-        buckets: Dict[str, List[Any]] = defaultdict(list)
-        for q in queries:
-            buckets[str(getattr(q, "intent_type", "general"))].append(q)
-
-        chunks: List[List[Any]] = []
-        for group in buckets.values():
-            for i in range(0, len(group), 10):
-                chunks.append(group[i : i + 10])
-
+        # A fixed five-query batch bounds request volume. Keep calls sequential
+        # and briefly spaced to reduce pressure on free-tier rate limits.
+        chunks = [
+            list(queries[i : i + 5])
+            for i in range(0, len(queries), 5)
+        ]
         eval_by_query_id: Dict[int, Optional[Evaluation]] = {}
-        workers = min(self._max_workers, max(1, len(chunks)))
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            chunk_futures = [
-                (chunk, pool.submit(self._call_gemini_batch, chunk, deadline)) for chunk in chunks
-            ]
-            for chunk, future in chunk_futures:
-                deadline.check()
-                try:
-                    by_index, cited_urls = future.result(timeout=max(0.1, deadline.remaining()))
-                    for idx, q in enumerate(chunk):
-                        item = by_index.get(idx)
-                        if item is not None:
-                            eval_by_query_id[id(q)] = self._build_evaluation(
-                                brand, q.query_text, item, default_cited_urls=cited_urls
-                            )
-                except FuturesTimeoutError:
-                    deadline.check()
-                except Exception as exc:
-                    logger.warning("Batched visibility chunk unavailable (%s).", exc)
+        for chunk_index, chunk in enumerate(chunks):
+            deadline.check()
+            try:
+                by_index, cited_urls = self._call_gemini_batch(chunk, deadline)
+                for idx, q in enumerate(chunk):
+                    item = by_index.get(idx)
+                    if item is not None:
+                        eval_by_query_id[id(q)] = self._build_evaluation(
+                            brand,
+                            q.query_text,
+                            item,
+                            default_cited_urls=cited_urls,
+                            evaluator_name="{}:{}".format(
+                                "grounded" if self._last_batch_grounded else "model_only",
+                                self.model_name,
+                            )[:40],
+                        )
+            except Exception as exc:
+                logger.warning("Batched visibility chunk unavailable (%s).", exc)
+            if chunk_index < len(chunks) - 1 and deadline.remaining() > 1.5:
+                time.sleep(1.5)
 
         ordered: List[Tuple[Any, Optional[Evaluation]]] = []
         for q in queries:
