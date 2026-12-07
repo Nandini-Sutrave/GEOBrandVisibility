@@ -14,7 +14,7 @@ from google import genai
 from google.genai import types
 from pydantic import BaseModel, Field
 
-from app.config import Settings
+from app.config import Settings, configured_gemini_api_keys
 from app.services.deadline import Deadline
 
 logger = logging.getLogger("geo.visibility")
@@ -219,6 +219,18 @@ def _is_resource_exhausted_error(exc: Exception) -> bool:
     return str(code) == "429" or "429" in message or "resource_exhausted" in message
 
 
+def _is_key_rejected_error(exc: Exception) -> bool:
+    code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    message = str(exc).lower()
+    return code in (401, 403, 503) or any(
+        marker in message
+        for marker in (
+            "api_key_invalid", "invalid api key", "permission_denied", "unauthorized",
+            "service unavailable", "503",
+        )
+    )
+
+
 def _retry_with_backoff(
     fn, deadline: Optional[Deadline] = None, stop_on_resource_exhausted: bool = False
 ):
@@ -246,21 +258,29 @@ def _retry_with_backoff(
 
 
 class LiveGeminiEvaluator:
-    name = "gemini-2.5-flash-lite"
+    name = "gemini-3.5-flash-lite"
 
     def __init__(
         self,
         api_key: Optional[str] = None,
+        api_keys: Optional[Sequence[str]] = None,
         max_workers: int = 2,
         category: str = "",
         expected_attributes: Sequence[str] = (),
     ) -> None:
-        raw_key = os.getenv("GEMINI_API_KEY", "") if api_key is None else api_key
-        self._api_key = raw_key.strip()
+        if api_keys is not None:
+            configured_keys = list(api_keys)
+        elif api_key is not None:
+            configured_keys = [api_key]
+        else:
+            configured_keys = configured_gemini_api_keys()
+        self._api_keys = list(dict.fromkeys(key.strip() for key in configured_keys if key and key.strip()))
+        self._active_key_index = 0
+        self._api_key = self._api_keys[0] if self._api_keys else ""
         self.model_name = (
             os.getenv("GEMINI_MODEL", "").strip()
             or Settings().gemini_model.strip()
-            or "gemini-2.5-flash-lite"
+            or "gemini-3.5-flash-lite"
         )
         self.name = self.model_name
         self._max_workers = max(1, max_workers)
@@ -277,8 +297,9 @@ class LiveGeminiEvaluator:
         deadline: Optional[Deadline] = None,
         use_search: bool = True,
         stop_on_resource_exhausted: bool = False,
+        api_key: Optional[str] = None,
     ) -> Tuple[dict, List[str]]:
-        client = genai.Client(api_key=self._api_key)
+        client = genai.Client(api_key=api_key or self._api_key)
 
         def _invoke(use_schema: bool):
             config_options = {"temperature": 0.2}
@@ -336,7 +357,54 @@ class LiveGeminiEvaluator:
             f"3. attribute_drivers: a brief explanation of the key product attributes ({attrs_hint}) "
             "that drove these recommendations."
         )
-        payload, cited_urls = self._generate_grounded_json(prompt, _LiveVisibilityResponse)
+        key_order = [
+            (self._active_key_index + offset) % len(self._api_keys)
+            for offset in range(len(self._api_keys))
+        ]
+        payload = None
+        cited_urls: List[str] = []
+        last_error: Optional[Exception] = None
+        self._last_batch_grounded = True
+        for key_index in key_order:
+            try:
+                payload, cited_urls = self._generate_grounded_json(
+                    prompt,
+                    _LiveVisibilityResponse,
+                    stop_on_resource_exhausted=True,
+                    api_key=self._api_keys[key_index],
+                )
+                self._active_key_index = key_index
+                self._api_key = self._api_keys[key_index]
+                break
+            except Exception as exc:
+                last_error = exc
+                if not (_is_resource_exhausted_error(exc) or _is_key_rejected_error(exc)):
+                    raise
+        if payload is None:
+            self._last_batch_grounded = False
+            ungrounded_prompt = prompt.replace(
+                "using live Google Search",
+                "answering from model knowledge without live search",
+            )
+            for key_index in key_order:
+                try:
+                    payload, cited_urls = self._generate_grounded_json(
+                        ungrounded_prompt,
+                        _LiveVisibilityResponse,
+                        use_search=False,
+                        api_key=self._api_keys[key_index],
+                    )
+                    self._active_key_index = key_index
+                    self._api_key = self._api_keys[key_index]
+                    break
+                except Exception as exc:
+                    last_error = exc
+                    if not (_is_resource_exhausted_error(exc) or _is_key_rejected_error(exc)):
+                        raise
+        if payload is None:
+            if last_error:
+                raise last_error
+            raise RuntimeError("No usable Gemini API key is configured.")
         if cited_urls and "_cited_urls" not in payload:
             payload = {**payload, "_cited_urls": cited_urls}
         return payload
@@ -360,31 +428,62 @@ class LiveGeminiEvaluator:
             f"- `attribute_drivers`: key product attributes ({attrs_hint}) and published specs that drove recommendations.\n\n"
             f"Queries:\n{numbered}"
         )
-        try:
-            payload, cited_urls = self._generate_grounded_json(
-                prompt,
-                _BatchVisibilityResponse,
-                deadline=deadline,
-                stop_on_resource_exhausted=True,
-            )
-            self._last_batch_grounded = True
-        except Exception as exc:
-            if not _is_resource_exhausted_error(exc):
-                raise
-            logger.warning(
-                "Google Search grounding quota exhausted; retrying this batch without Search."
-            )
+        key_order = [
+            (self._active_key_index + offset) % len(self._api_keys)
+            for offset in range(len(self._api_keys))
+        ]
+        last_error: Optional[Exception] = None
+        payload: Optional[dict] = None
+        cited_urls: List[str] = []
+        for key_index in key_order:
+            try:
+                payload, cited_urls = self._generate_grounded_json(
+                    prompt,
+                    _BatchVisibilityResponse,
+                    deadline=deadline,
+                    stop_on_resource_exhausted=True,
+                    api_key=self._api_keys[key_index],
+                )
+                self._active_key_index = key_index
+                self._api_key = self._api_keys[key_index]
+                break
+            except Exception as exc:
+                last_error = exc
+                if not (_is_resource_exhausted_error(exc) or _is_key_rejected_error(exc)):
+                    raise
+                logger.warning(
+                    "Gemini key %d could not run grounded visibility; trying the next configured key (%s).",
+                    key_index + 1,
+                    exc,
+                )
+
+        if payload is None:
+            logger.warning("Grounded Search unavailable on all configured Gemini keys; retrying model-only.")
             self._last_batch_grounded = False
             prompt = prompt.replace(
                 "using Google Search",
                 "answering from model knowledge without live search",
             )
-            payload, cited_urls = self._generate_grounded_json(
-                prompt,
-                _BatchVisibilityResponse,
-                deadline=deadline,
-                use_search=False,
-            )
+            for key_index in key_order:
+                try:
+                    payload, cited_urls = self._generate_grounded_json(
+                        prompt,
+                        _BatchVisibilityResponse,
+                        deadline=deadline,
+                        use_search=False,
+                        api_key=self._api_keys[key_index],
+                    )
+                    self._active_key_index = key_index
+                    self._api_key = self._api_keys[key_index]
+                    break
+                except Exception as exc:
+                    last_error = exc
+                    if not (_is_resource_exhausted_error(exc) or _is_key_rejected_error(exc)):
+                        raise
+            if payload is None:
+                if last_error:
+                    raise last_error
+                raise RuntimeError("No usable Gemini API key is configured.")
         by_index: Dict[int, dict] = {}
         for item in payload.get("results", []):
             if isinstance(item, dict) and "index" in item:
@@ -446,7 +545,10 @@ class LiveGeminiEvaluator:
             return None
         try:
             payload = self._call_gemini(query)
-            return self._build_evaluation(brand, query, payload)
+            mode = "grounded" if self._last_batch_grounded else "model_only"
+            return self._build_evaluation(
+                brand, query, payload, evaluator_name=f"{mode}:{self.model_name}"[:40]
+            )
         except Exception as exc:
             logger.warning("Live Gemini visibility evaluation unavailable (%s).", exc)
             return None

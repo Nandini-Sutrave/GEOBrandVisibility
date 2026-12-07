@@ -116,7 +116,7 @@ def test_dashboard_visibility_aggregates_only_successful_evaluations(make_client
                 query_id=queries[0].id,
                 llm_output_snippet="Campus is recommended.",
                 brand_mentioned=True,
-                evaluator="grounded:gemini-2.5-flash-lite",
+                evaluator="grounded:gemini-3.5-flash-lite",
                 confidence=0.9,
             ),
             AIVisibilityRecord(
@@ -124,7 +124,7 @@ def test_dashboard_visibility_aggregates_only_successful_evaluations(make_client
                 query_id=queries[1].id,
                 llm_output_snippet="Puma is recommended.",
                 brand_mentioned=False,
-                evaluator="model_only:gemini-2.5-flash-lite",
+                evaluator="model_only:gemini-3.5-flash-lite",
                 confidence=0.7,
             ),
             AIVisibilityRecord(
@@ -151,12 +151,13 @@ def test_dashboard_visibility_aggregates_only_successful_evaluations(make_client
     assert response.status_code == 200, response.text
     data = response.json()
     summary = data["agent_2_visibility"]["summary"]
-    assert summary["total_queries"] == summary["live_queries"] == 2
+    assert summary["total_queries"] == summary["grounded_queries"] == 1
+    assert summary["live_queries"] == 2
     assert summary["grounded_queries"] == 1
     assert summary["model_only_queries"] == 1
     assert summary["mentioned"] == 1
-    assert summary["mention_rate"] == 0.5
-    assert summary["mean_confidence"] == 0.8
+    assert summary["mention_rate"] == 1.0
+    assert summary["mean_confidence"] == 0.9
     assert summary["simulated"] is False
     assert len(data["agent_2_visibility"]["records"]) == 2
     assert data["coverage"]["visibility_results"] == 2

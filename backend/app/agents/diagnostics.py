@@ -7,7 +7,6 @@ builds comparative competitor summaries + valid Schema.org Product JSON-LD patch
 """
 import json
 import logging
-import os
 import re
 import uuid
 from collections import Counter
@@ -19,6 +18,8 @@ from google import genai
 from google.genai import types
 from pydantic import BaseModel, Field
 
+from app.config import configured_gemini_api_keys
+from app.agents.visibility import is_search_grounded_evaluation, is_successful_evaluation
 from app.models import (
     ActionType,
     AIVisibilityRecord,
@@ -268,13 +269,14 @@ def _competitor_summary(
     assortment_mismatches: Sequence[Tuple[str, str, str]] = (),
 ) -> str:
     records_to_check = list(matched_omitted) or list(all_omitted)
+    cited_records = [rec for rec in records_to_check if getattr(rec, "cited_urls", None)]
     comp_counts: Counter = Counter()
     reasons: List[str] = []
     cited_urls: List[str] = []
     seen_reasons = set()
     seen_urls = set()
 
-    for rec in records_to_check:
+    for rec in cited_records:
         for comp in getattr(rec, "competitors_mentioned", None) or []:
             name = str(comp).strip()
             if name:
@@ -316,7 +318,7 @@ def _competitor_summary(
         if top_comps:
             comp_phrase = ", ".join(top_comps)
             comp_line = (
-                f"Root Cause: True GEO / Schema Breaking Point — '{record.product_name}' in range{price_note} "
+                f"Grounded omission signal: '{record.product_name}' in range{price_note} "
                 f"for {intent_labels} queries{examples_clause}. "
                 f"Side-by-side: Target omitted [{gap_labels}] ({product_gap_detail}) in Schema.org Product JSON-LD vs. "
                 f"Winning competitors ({comp_phrase}) published {published_str}"
@@ -328,14 +330,14 @@ def _competitor_summary(
             parts.append(comp_line + ".")
         elif records_to_check:
             parts.append(
-                f"Root Cause: True GEO / Schema Breaking Point — '{record.product_name}' in range{price_note} "
+                f"Grounded omission signal: '{record.product_name}' in range{price_note} "
                 f"was omitted across {len(records_to_check)} {intent_labels} queries{examples_clause} "
                 f"while [{gap_labels}] ({product_gap_detail}) is missing from Schema.org Product JSON-LD."
             )
         else:
             parts.append(
-                f"Root Cause: True GEO / Schema Breaking Point — on '{record.product_name}', publishing [{gap_labels}] "
-                f"({product_gap_detail}) in Schema.org Product JSON-LD enables machine verification for {intent_labels} queries."
+                f"Page-level schema finding: on '{record.product_name}', publishing [{gap_labels}] "
+                f"({product_gap_detail}) in Schema.org Product JSON-LD enables machine verification."
             )
 
     if assortment_mismatches:
@@ -401,11 +403,10 @@ def _dynamic_fallback_jsonld(record: EvidenceRecord) -> str:
 def _generate_jsonld_patches_via_gemini(
     records: Sequence[EvidenceRecord],
     category: str,
-    api_key: str,
+    api_keys: Sequence[str],
 ) -> Dict[int, str]:
-    if not records or not api_key:
+    if not records or not api_keys:
         return {}
-    client = genai.Client(api_key=api_key)
     batch_items = []
     for idx, rec in enumerate(records):
         specs = dict(getattr(rec, "extracted_specs", None) or {})
@@ -433,15 +434,34 @@ def _generate_jsonld_patches_via_gemini(
         f"and `additionalProperty` (`PropertyValue`) entries for category-specific specifications.\n\n"
         f"Products:\n{json.dumps(batch_items, ensure_ascii=False)}"
     )
-    response = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=_JsonLdPatchBatchSchema,
-            temperature=0.1,
-        ),
-    )
+    response = None
+    last_error = None
+    for api_key in api_keys:
+        try:
+            client = genai.Client(api_key=api_key)
+            response = client.models.generate_content(
+                model="gemini-3.5-flash-lite",
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=_JsonLdPatchBatchSchema,
+                    temperature=0.1,
+                ),
+            )
+            break
+        except Exception as exc:
+            last_error = exc
+            message = str(exc).lower()
+            code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+            if code not in (401, 403, 429, 503) and not any(
+                marker in message for marker in ("resource_exhausted", "rate limit", "quota", "invalid api key")
+            ):
+                raise
+            logger.warning("Gemini key could not generate schema patch; trying next configured key (%s).", exc)
+    if response is None:
+        if last_error:
+            raise last_error
+        return {}
     payload = json.loads(response.text)
     patches: Dict[int, str] = {}
     for item in payload.get("patches", []):
@@ -466,8 +486,13 @@ def diagnose(
 ) -> List[Action]:
     query_by_id = {q.id: q for q in queries}
     simulated = any(v.evaluator == "simulated" for v in visibility)
-    # Synthetic mentions must never be treated as proof of a search visibility gap.
-    omitted_records = [] if simulated else [v for v in visibility if not v.brand_mentioned]
+    # Only successful, Search-grounded omissions can support a visibility-based diagnosis.
+    omitted_records = [
+        v for v in visibility
+        if is_successful_evaluation(v)
+        and is_search_grounded_evaluation(v)
+        and not v.brand_mentioned
+    ]
     official = [e for e in evidence if e.source_type == SourceType.OFFICIAL]
 
     patch_targets: List[EvidenceRecord] = []
@@ -483,10 +508,10 @@ def diagnose(
             patch_targets.append(rec)
 
     ai_patches: Dict[int, str] = {}
-    api_key = os.getenv("GEMINI_API_KEY", "").strip()
-    if api_key and patch_targets:
+    api_keys = configured_gemini_api_keys()
+    if api_keys and patch_targets:
         try:
-            ai_patches = _generate_jsonld_patches_via_gemini(patch_targets, category, api_key)
+            ai_patches = _generate_jsonld_patches_via_gemini(patch_targets, category, api_keys)
         except Exception as exc:
             logger.warning("Gemini JSON-LD patch generation failed (%s); using dynamic builder.", exc)
     patch_by_id = {
@@ -556,8 +581,8 @@ def diagnose(
         if example_queries:
             examples_str = " and ".join(f'"{q}"' for q in example_queries)
             text = (
-                f"[True GEO / Schema Breaking Point] For '{record.product_name}': {tailored_fix} "
-                f"to address omitted {intent_list} queries such as {examples_str}"
+                f"[Grounded omission signal / schema opportunity] For '{record.product_name}': {tailored_fix} "
+                f"alongside grounded omissions in {intent_list} queries such as {examples_str}"
                 f"{' (simulated evaluation context)' if simulated else ''}."
             )
         elif assort:
@@ -568,9 +593,8 @@ def diagnose(
             )
         else:
             text = (
-                f"[True GEO / Schema Breaking Point] For '{record.product_name}': {tailored_fix} "
-                f"to capture AI search queries for {intent_list}"
-                f"{' (simulated evaluation context)' if simulated else ''}."
+                f"[Page-level schema finding] For '{record.product_name}': {tailored_fix}. "
+                "Visibility was not used to infer impact."
             )
 
         summary = _competitor_summary(

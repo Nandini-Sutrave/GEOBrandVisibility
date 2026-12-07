@@ -25,7 +25,7 @@ from google.genai import types
 from pydantic import BaseModel, Field
 
 from app.agents.pricing import clean_inr_price, has_inr_marker
-from app.config import Settings
+from app.config import Settings, configured_gemini_api_keys
 from app.models import SourceType
 from app.services.brands import BrandSource
 from app.services.deadline import DeadlineExceeded
@@ -33,6 +33,20 @@ from app.services.fetcher import FetchError, SafeFetcher
 
 logger = logging.getLogger("geo.evidence")
 IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def _try_gemini_keys(api_keys: Sequence[str], operation):
+    """Retry a Gemini operation with each configured key without logging secrets."""
+    last_error = None
+    for index, api_key in enumerate(api_keys, start=1):
+        try:
+            return operation(api_key)
+        except Exception as exc:
+            last_error = exc
+            logger.warning("Gemini request failed with configured key %d; trying another key (%s).", index, exc)
+    if last_error:
+        raise last_error
+    return None
 
 _TRACKING_QUERY_EXACT = frozenset({
     "srsltid", "gad_source", "gad_campaignid", "gbraid", "gclid", "irclickid",
@@ -506,7 +520,7 @@ def _discover_via_search_grounding(
     if not domain or not api_key:
         return []
     client = genai.Client(api_key=api_key)
-    model_name = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+    model_name = os.getenv("GEMINI_MODEL", Settings().gemini_model)
 
     harvested: List[str] = []
     seen = set()
@@ -607,7 +621,7 @@ def _select_category_urls_with_gemini(
         f"Candidate URLs:\n{numbered}"
     )
     response = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
+        model=Settings().gemini_model,
         contents=prompt,
         config=types.GenerateContentConfig(
             response_mime_type="application/json",
@@ -722,17 +736,20 @@ def discover_product_urls(
             warnings.append("Time budget reached while reading sitemaps.")
 
     candidates = [url for url in list(products)[:40] if _is_candidate_url(url, fetcher)]
-    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    api_keys = configured_gemini_api_keys()
     domain = (urlsplit(target_url or brand.origin).hostname or "").lower()
 
     selected: List[str] = []
     gemini_filter_failed = False
-    if not api_key:
-        diagnostics["search_grounding"] = {"status": "unavailable", "reason": "GEMINI_API_KEY is not configured."}
-    if candidates and api_key and not robots_blocked:
+    if not api_keys:
+        diagnostics["search_grounding"] = {"status": "unavailable", "reason": "No Gemini API key is configured."}
+    if candidates and api_keys and not robots_blocked:
         try:
-            selected = _select_category_urls_with_gemini(
-                candidates[:40], category, settings.max_products, api_key
+            selected = _try_gemini_keys(
+                api_keys,
+                lambda key: _select_category_urls_with_gemini(
+                    candidates[:40], category, settings.max_products, key
+                ),
             )
             if len(selected) >= 3:
                 return selected
@@ -744,14 +761,23 @@ def discover_product_urls(
             gemini_filter_failed = True
             diagnostics["category_filter"] = {"status": "failed", "reason": str(exc)}
             logger.warning("Gemini URL category filtering failed (%s); using candidate slice.", exc)
-            selected = candidates[: settings.max_products]
+            selected = []
 
-    if api_key and domain and (robots_blocked or not candidates or len(selected) < 3):
+    if api_keys and domain and (robots_blocked or not candidates or len(selected) < 3):
         try:
             diagnostics["search_grounding"] = {"status": "attempted", "domain": domain}
-            grounded = _discover_via_search_grounding(
-                domain, category, fetcher, api_key, limit=10
-            )
+            grounded: List[str] = []
+            grounding_error = None
+            for api_key in api_keys:
+                try:
+                    grounded = _discover_via_search_grounding(domain, category, fetcher, api_key, limit=10)
+                    if grounded:
+                        break
+                except Exception as exc:
+                    grounding_error = exc
+                    logger.warning("Gemini search grounding failed with a configured key (%s); trying another.", exc)
+            if not grounded and grounding_error:
+                raise grounding_error
             merged = list(selected)
             for url in grounded:
                 if url not in merged:
@@ -780,17 +806,16 @@ def discover_product_urls(
                 expanded = list(dict.fromkeys(u for u in expanded if _is_candidate_url(u, fetcher)))
                 if expanded:
                     try:
-                        selected_expanded = _select_category_urls_with_gemini(
-                            expanded[:40], category, settings.max_products, api_key
+                        selected_expanded = _try_gemini_keys(
+                            api_keys,
+                            lambda key: _select_category_urls_with_gemini(
+                                expanded[:40], category, settings.max_products, key
+                            ),
                         )
                         if selected_expanded:
                             return selected_expanded[: settings.max_products]
                     except Exception as exc:
                         logger.warning("Expanded URL category filtering failed (%s).", exc)
-                    # Direct grounded PDP URLs remain a useful fallback if the
-                    # category gate itself is unavailable.
-                    if direct:
-                        return direct[: settings.max_products]
             else:
                 diagnostics["search_grounding"] = {"status": "no_results", "urls_found": 0}
         except Exception as exc:
@@ -802,7 +827,7 @@ def discover_product_urls(
     if selected:
         return selected[: settings.max_products]
 
-    if candidates and api_key and not gemini_filter_failed:
+    if candidates and api_keys and not gemini_filter_failed:
         diagnostics["category_filter"] = {"status": "no_category_match", "candidates_checked": len(candidates)}
         warnings.append("No candidate product URLs matched the category.")
         return []
@@ -1160,7 +1185,7 @@ Crawled pages:
 {json.dumps(items_payload, ensure_ascii=False)}
 """
     response = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
+        model=Settings().gemini_model,
         contents=prompt,
         config=types.GenerateContentConfig(
             response_mime_type="application/json",
@@ -1251,6 +1276,7 @@ def collect_official_evidence(
 ) -> EvidenceResult:
     """Never raises for site problems: failures become warnings."""
     result = EvidenceResult()
+    api_keys = configured_gemini_api_keys()
     result.diagnostics = {
         "robots": {"status": "not_attempted"},
         "sitemap": {"status": "not_attempted", "attempted": [], "candidate_urls": 0},
@@ -1323,7 +1349,7 @@ def collect_official_evidence(
             if record is None:
                 result.warnings.append("Page rejected by product DOM classifier: " + url)
             else:
-                if not os.getenv("GEMINI_API_KEY", "").strip() and not _locally_matches_category(category, record.product_name, final_url):
+                if not api_keys and not _locally_matches_category(category, record.product_name, final_url):
                     result.warnings.append("Unverified product excluded by local category gate: " + final_url)
                     result.diagnostics["category_filter"].setdefault("excluded_unverified", 0)
                     result.diagnostics["category_filter"]["excluded_unverified"] += 1
@@ -1334,7 +1360,7 @@ def collect_official_evidence(
                     local_gate_applied = True
                 else:
                     crawled_contexts.append(_page_context(final_url, body, record))
-                    if not os.getenv("GEMINI_API_KEY", "").strip():
+                    if not api_keys:
                         result.diagnostics["category_filter"]["status"] = "local_conservative_gate"
                         result.diagnostics["category_filter"]["verified"] = len(crawled_contexts)
                         local_gate_applied = True
@@ -1346,17 +1372,19 @@ def collect_official_evidence(
         result.warnings.append("Could not read robots.txt ({}); site not crawled.".format(exc))
 
     if crawled_contexts:
-        api_key = os.getenv("GEMINI_API_KEY", "").strip()
-        if api_key:
+        if api_keys:
             try:
                 fetcher.deadline.check()
-                result.records = _enrich_and_filter_with_gemini(
-                    crawled_contexts,
-                    category,
-                    api_key,
-                    result.warnings,
-                    expected_attributes=expected_attributes or (),
-                    diagnostics=result.diagnostics,
+                result.records = _try_gemini_keys(
+                    api_keys,
+                    lambda key: _enrich_and_filter_with_gemini(
+                        crawled_contexts,
+                        category,
+                        key,
+                        result.warnings,
+                        expected_attributes=expected_attributes or (),
+                        diagnostics=result.diagnostics,
+                    ),
                 )
                 return result
             except DeadlineExceeded:
@@ -1366,7 +1394,7 @@ def collect_official_evidence(
                 result.warnings.append("AI category assessment unavailable; using conservative local category checks.")
         result.records = (
             [ctx["record"] for ctx in crawled_contexts]
-            if local_gate_applied and not os.getenv("GEMINI_API_KEY", "").strip()
+            if local_gate_applied and not api_keys
             else _locally_filter_contexts(crawled_contexts, category, result.warnings, result.diagnostics)
         )
         result.records = result.records[: settings.max_products]

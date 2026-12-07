@@ -6,7 +6,6 @@ and identify the key physical/functional buyer attributes for downstream auditin
 """
 import json
 import logging
-import os
 import re
 from dataclasses import dataclass
 from typing import List
@@ -14,6 +13,8 @@ from typing import List
 from google import genai
 from google.genai import types
 from pydantic import BaseModel, Field
+from app.config import configured_gemini_api_keys
+from app.config import Settings
 
 logger = logging.getLogger("geo.intent")
 
@@ -69,10 +70,11 @@ def _generate_via_gemini(category: str, api_key: str) -> IntentProfile:
     - NEVER mention any specific brand name in any query.
     - Every query's `intent_type` MUST match one of your 5 `intent_pillars`.
     - Tailor pricing brackets (INR ₹), climate/usage scenarios, and technical specs naturally to '{category}'.
+    - Keep every query about the exact requested product class; do not drift into an adjacent category or assume a specialized use case that the category does not imply.
     """
 
     response = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
+        model=Settings().gemini_model,
         contents=prompt,
         config=types.GenerateContentConfig(
             response_mime_type="application/json",
@@ -182,8 +184,8 @@ def _combinatorial_fallback(category: str) -> IntentProfile:
 
 
 def discover_intent_profile(category: str) -> IntentProfile:
-    api_key = os.getenv("GEMINI_API_KEY", "").strip()
-    if api_key:
+    api_keys = configured_gemini_api_keys()
+    for index, api_key in enumerate(api_keys, start=1):
         try:
             profile = _generate_via_gemini(category, api_key)
             counts = {pillar: sum(q.intent_type == pillar for q in profile.queries) for pillar in profile.intent_pillars}
@@ -193,12 +195,9 @@ def discover_intent_profile(category: str) -> IntentProfile:
                 and all(count == 3 for count in counts.values())
             ):
                 return profile
-            logger.warning(
-                "Gemini returned an incomplete 15-query intent profile (%d); using category-agnostic fallback.",
-                len(profile.queries),
-            )
+            logger.warning("Gemini returned an incomplete intent profile with key %d; trying another key.", index)
         except Exception as exc:
-            logger.warning("Gemini intent discovery failed (%s); using fallback.", exc)
+            logger.warning("Gemini intent discovery failed with key %d (%s); trying another key.", index, exc)
     return _combinatorial_fallback(category)
 
 

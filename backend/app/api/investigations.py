@@ -101,7 +101,8 @@ def get_dashboard(
 
     all_records = inv.visibility_records
     records = [record for record in all_records if is_successful_evaluation(record)]
-    mentioned = sum(1 for r in records if r.brand_mentioned)
+    grounded_records = [record for record in records if is_search_grounded_evaluation(record)]
+    mentioned = sum(1 for r in grounded_records if r.brand_mentioned)
     unfinished = inv.status in (InvestigationStatus.PENDING, InvestigationStatus.RUNNING)
     age = datetime.now(timezone.utc) - inv.created_at
     previous_stmt = (
@@ -157,9 +158,10 @@ def get_dashboard(
         agent_1_intents=inv.intent_queries,
         agent_2_visibility=VisibilityBlock(
             summary=VisibilitySummary(
-                total_queries=len(records),
+                # Only Google Search grounded evaluations measure visibility.
+                total_queries=len(grounded_records),
                 mentioned=mentioned,
-                mention_rate=round(mentioned / len(records), 3) if records else None,
+                mention_rate=round(mentioned / len(grounded_records), 3) if grounded_records else None,
                 simulated=not records and any(
                     "simulated" in str(row.evaluator or "").lower()
                     for row in all_records
@@ -171,7 +173,11 @@ def get_dashboard(
                 model_only_queries=sum(
                     1 for record in records if not is_search_grounded_evaluation(record)
                 ),
-                mean_confidence=round(sum(r.confidence or 0 for r in records) / len(records), 2) if records else 0.0,
+                mean_confidence=(
+                    round(sum(r.confidence or 0 for r in grounded_records) / len(grounded_records), 2)
+                    if grounded_records
+                    else 0.0
+                ),
             ),
             records=records,
         ),

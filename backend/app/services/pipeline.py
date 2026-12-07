@@ -4,7 +4,6 @@ Each stage commits on its own, so a failure leaves earlier results inspectable
 and no transaction (or pooled connection) is held during network calls.
 """
 import logging
-import os
 import uuid
 from dataclasses import asdict
 from typing import List, Optional
@@ -18,7 +17,7 @@ from app.agents.diagnostics import diagnose
 from app.agents.evidence import collect_official_evidence
 from app.agents.intent import Intent, IntentProfile, discover_intent_profile
 from app.agents.visibility import LiveGeminiEvaluator, SimulatedEvaluator, VisibilityEvaluator
-from app.config import Settings
+from app.config import Settings, configured_gemini_api_keys
 from app.errors import PipelineError, classify_db_error
 from app.models import (
     AIVisibilityRecord,
@@ -100,18 +99,18 @@ def run_pipeline(
         investigation.expected_attributes = list(profile.expected_attributes)
         investigation.intent_pillars = list(profile.intent_pillars)
         db.commit()
-        api_key = os.getenv("GEMINI_API_KEY", "").strip()
+        api_keys = configured_gemini_api_keys(settings)
         if evaluator is None:
-            if api_key:
+            if api_keys:
                 evaluator = LiveGeminiEvaluator(
-                    api_key=api_key,
+                    api_keys=api_keys,
                     category=category,
                     expected_attributes=profile.expected_attributes,
                 )
             elif settings.enable_simulated_visibility:
                 evaluator = SimulatedEvaluator()
             else:
-                pipeline_warnings.append("Visibility not measured: configure GEMINI_API_KEY for live search-grounded evaluation.")
+                pipeline_warnings.append("Visibility not measured: configure GEMINI_API_KEY or GEMINI_API_KEYS for live search-grounded evaluation.")
         queries = [
             IntentQuery(
                 id=uuid.uuid4(),
@@ -149,7 +148,7 @@ def run_pipeline(
             )
         db.add_all(visibility)
         db.commit()
-        if api_key and isinstance(evaluator, LiveGeminiEvaluator) and len(visibility) < len(queries):
+        if api_keys and isinstance(evaluator, LiveGeminiEvaluator) and len(visibility) < len(queries):
             pipeline_warnings.append("Live visibility evaluation was incomplete; unavailable queries were left unmeasured.")
 
         stage = "agent_3_evidence"

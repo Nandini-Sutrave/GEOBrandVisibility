@@ -5,7 +5,7 @@
     python3.9 -m venv .venv && . .venv/bin/activate
     pip install -r requirements.txt
     python -m playwright install chromium
-    cp .env.example .env              # set GEO_DATABASE_URL and GEMINI_API_KEY
+    cp .env.example .env              # set GEO_DATABASE_URL and a Gemini API key
     python -m app.init_db             # explicit; the server never creates tables
     uvicorn app.main:app --port 8000  # API docs at /docs
 
@@ -19,6 +19,13 @@
     GEO_TEST_DATABASE_URL=postgresql+psycopg2://user:pass@localhost:5432/geo_test pytest
 
 ## API behaviour
+
+Set `GEMINI_API_KEY` for the existing single-key setup, or `GEMINI_API_KEYS` to a
+comma-separated list. The backend rotates to the next configured key after an
+authentication or quota error; if Search grounding is unavailable for every key,
+it can still return clearly labeled model-only previews. Only Search-grounded
+    results count toward visibility scores. Gemini quotas are project-scoped, so
+multiple keys from one project do not increase that project's quota.
 
 | Response | Meaning |
 |---|---|
@@ -39,7 +46,7 @@ Pipeline errors include `details.investigation_id`, so the failed run can be ope
 
 ## Limits
 
-- Without `GEMINI_API_KEY`, live visibility is reported as not measured. Simulation is opt-in with `GEO_ENABLE_SIMULATED_VISIBILITY=true` and is never treated as measured evidence.
+- Without a Gemini API key, live visibility is reported as not measured. Model-only previews are excluded from visibility scores and competitor diagnosis. Simulation is opt-in with `GEO_ENABLE_SIMULATED_VISIBILITY=true` and is never treated as measured evidence.
 - Product candidates must pass a category check. If AI assessment is unavailable, the conservative local gate may return fewer than eight products rather than include unverified items.
 - Brand profiles cover Campus, Bata, Puma India, Decathlon India and Woodland India. Reports include robots, sitemap, grounding, static/rendered crawl and category-filter diagnostics.
 - No marketplace collector exists, so `price_harmonization` cannot fire from live data.

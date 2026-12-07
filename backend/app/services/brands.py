@@ -64,7 +64,7 @@ BRANDS = (
         aliases=("puma", "puma india"),
         origin="https://in.puma.com",
         allowed_hosts=("in.puma.com",),
-        product_path=re.compile(r"^/(?:in/en/)?pd/[^/]+/[^/]+/?$"),
+        product_path=re.compile(r"^(?:/(?:in/en/)?pd/[^/]+/[^/]+/?|/products/[^/]+/?)$", re.I),
         sells_in_inr=True,
         sitemap_paths=("/sitemap.xml", "/sitemap_index.xml"),
     ),

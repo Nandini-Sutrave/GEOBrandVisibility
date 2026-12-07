@@ -1,6 +1,8 @@
 """Runtime settings. Every value can be overridden with a GEO_* environment variable."""
 from functools import lru_cache
-from typing import List
+import os
+import re
+from typing import List, Optional
 
 from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -34,8 +36,16 @@ class Settings(BaseSettings):
     max_sitemaps: int = Field(6, ge=1)
     max_products: int = Field(8, ge=1)
     enable_simulated_visibility: bool = False
+    gemini_api_keys: str = Field(
+        "",
+        validation_alias=AliasChoices("GEMINI_API_KEYS", "GEO_GEMINI_API_KEYS"),
+    )
+    gemini_api_key: str = Field(
+        "",
+        validation_alias=AliasChoices("GEMINI_API_KEY", "GEO_GEMINI_API_KEY"),
+    )
     gemini_model: str = Field(
-        "gemini-2.5-flash-lite",
+        "gemini-3.5-flash-lite",
         validation_alias=AliasChoices("GEMINI_MODEL", "GEO_GEMINI_MODEL"),
     )
 
@@ -45,3 +55,24 @@ class Settings(BaseSettings):
 @lru_cache
 def get_settings() -> Settings:
     return Settings()
+
+
+def configured_gemini_api_keys(settings: Optional[Settings] = None) -> List[str]:
+    """Return configured Gemini keys in priority order, supporting legacy single-key setups."""
+    # Explicit process environment values override .env settings. This also lets
+    # operators set either variable to an empty string to disable credentials.
+    env_names = ("GEMINI_API_KEYS", "GEMINI_API_KEY", "GEO_GEMINI_API_KEYS", "GEO_GEMINI_API_KEY")
+    if any(name in os.environ for name in env_names):
+        raw_values = [os.getenv(name, "") for name in env_names]
+    else:
+        configured = settings or Settings()
+        raw_values = [configured.gemini_api_keys, configured.gemini_api_key]
+    keys: List[str] = []
+    seen = set()
+    for raw in raw_values:
+        for value in re.split(r"[,;\r\n]+", raw or ""):
+            key = value.strip()
+            if key and key not in seen:
+                seen.add(key)
+                keys.append(key)
+    return keys
