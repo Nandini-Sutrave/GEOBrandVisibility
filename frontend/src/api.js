@@ -2,8 +2,8 @@
 // no polling and no automatic retries.
 const BASE_URL = (import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000').replace(/\/+$/, '')
 
-// The server's pipeline budget is 45s and cooperative, so allow some headroom.
-const RUN_TIMEOUT_MS = 75_000
+// The server caps a pipeline at 240s; allow bounded response overhead.
+const RUN_TIMEOUT_MS = 270_000
 const READ_TIMEOUT_MS = 15_000
 
 export class ApiError extends Error {
@@ -58,8 +58,8 @@ async function request(path, { timeoutMs, timeoutMessage, ...options }) {
   }
 }
 
-export function createInvestigation({ brandName, category, targetUrl }) {
-  return request('/api/investigations', {
+export function previewQueries({ brandName, category, targetUrl }) {
+  return request('/api/investigations/preview-queries', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -67,9 +67,45 @@ export function createInvestigation({ brandName, category, targetUrl }) {
       category,
       target_url: targetUrl || null,
     }),
-    timeoutMs: RUN_TIMEOUT_MS,
+    timeoutMs: READ_TIMEOUT_MS,
+    timeoutMessage: 'Preparing editable shopper queries took too long.',
+  })
+}
+
+export function createInvestigation({ brandName, category, targetUrl, customQueries = null, asyncMode = false }) {
+  const payload = {
+    brand_name: brandName,
+    category,
+    target_url: targetUrl || null,
+  }
+  if (Array.isArray(customQueries) && customQueries.length > 0) {
+    payload.custom_queries = customQueries
+  }
+  const suffix = asyncMode ? '?async_mode=true' : ''
+  return request(`/api/investigations${suffix}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    timeoutMs: asyncMode ? READ_TIMEOUT_MS : RUN_TIMEOUT_MS,
     timeoutMessage:
       'No response in time. The run may still be in progress on the server; running again creates a new investigation.',
+  })
+}
+
+export function getInvestigationStatus(investigationId) {
+  return request(`/api/investigations/${encodeURIComponent(investigationId)}/status`, {
+    timeoutMs: READ_TIMEOUT_MS,
+    timeoutMessage: 'Checking audit progress took too long.',
+  })
+}
+
+export function replayFix(investigationId, targetCause = null) {
+  return request(`/api/investigations/${encodeURIComponent(investigationId)}/replay`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ target_cause: targetCause }),
+    timeoutMs: READ_TIMEOUT_MS,
+    timeoutMessage: 'Running the fix replay simulation took too long.',
   })
 }
 

@@ -132,6 +132,10 @@ class IntentQuery(Base):
     investigation_id: Mapped[uuid.UUID] = _investigation_fk()
     query_text: Mapped[str] = mapped_column(String(300), nullable=False)
     intent_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    criteria: Mapped[List[str]] = mapped_column(JSON, nullable=False, default=list)
+    constraints: Mapped[Dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    eligible_products: Mapped[List[str]] = mapped_column(JSON, nullable=False, default=list)
+    price_band: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSON)
 
 
 class AIVisibilityRecord(Base):
@@ -144,7 +148,7 @@ class AIVisibilityRecord(Base):
             ["intent_queries.investigation_id", "intent_queries.id"],
             ondelete="CASCADE",
         ),
-        UniqueConstraint("query_id", "evaluator"),
+        UniqueConstraint("query_id", "evaluator", "run_index"),
         CheckConstraint("serp_rank IS NULL OR serp_rank >= 1", name="serp_rank_positive"),
     )
 
@@ -159,6 +163,12 @@ class AIVisibilityRecord(Base):
     omission_reason: Mapped[Optional[str]] = mapped_column(Text)
     cited_urls: Mapped[List[str]] = mapped_column(JSON, nullable=False, default=list)
     confidence: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    run_index: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    evaluation_mode: Mapped[str] = mapped_column(String(24), nullable=False, default="search_grounded")
+    raw_answer: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    criteria: Mapped[List[str]] = mapped_column(JSON, nullable=False, default=list)
+    winners: Mapped[List[Dict[str, Any]]] = mapped_column(JSON, nullable=False, default=list)
+    quoted_sentences: Mapped[List[str]] = mapped_column(JSON, nullable=False, default=list)
 
 
 class EvidenceRecord(Base):
@@ -185,6 +195,11 @@ class EvidenceRecord(Base):
     schema_audit_labels: Mapped[Dict[str, str]] = mapped_column(JSON, nullable=False, default=dict)
     evidence_method: Mapped[str] = mapped_column(String(32), nullable=False, default="jsonld")
     confidence: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    visible_text: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    hidden_text: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    structured_data: Mapped[Dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    criteria_results: Mapped[List[Dict[str, Any]]] = mapped_column(JSON, nullable=False, default=list)
+    fetch_status: Mapped[str] = mapped_column(String(24), nullable=False, default="clear")
 
 
 class DiagnosticAction(Base):
@@ -211,3 +226,10 @@ class DiagnosticAction(Base):
     impact_score: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     effort: Mapped[str] = mapped_column(String(16), nullable=False, default="medium")
     validation_step: Mapped[str] = mapped_column(Text, nullable=False, default="Re-run the audit and confirm the issue is resolved.")
+    confidence: Mapped[float] = mapped_column(Float, nullable=False, default=0.7)
+    root_cause: Mapped[str] = mapped_column(String(32), nullable=False, default="unexplained")
+    affected_product_ids: Mapped[List[str]] = mapped_column(JSON, nullable=False, default=list)
+    affected_query_ids: Mapped[List[str]] = mapped_column(JSON, nullable=False, default=list)
+    evidence_ids: Mapped[List[str]] = mapped_column(JSON, nullable=False, default=list)
+    trade_off: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    follow_up_measure: Mapped[str] = mapped_column(Text, nullable=False, default="")

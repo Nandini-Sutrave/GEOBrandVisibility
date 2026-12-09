@@ -56,10 +56,16 @@ Pipeline errors include `details.investigation_id`, so the failed run can be ope
 - Check each site's terms. `robots.txt` is read with Python's parser, which ignores wildcard rules.
 - Time budgets are cooperative: DNS lookups, HTML parsing and a single in-flight read can
   overrun slightly. Put a proxy timeout above `GEO_PIPELINE_TIMEOUT_S`.
+- The default four-agent pipeline budget is 120 seconds (maximum 240), with per-request
+  connect/read timeouts and bounded sitemap/product candidate counts. Set client and proxy
+  timeouts above the configured pipeline budget so multi-page audits can finish cleanly.
 - A client disconnect does not cancel a run. A killed process leaves it `running`
   (the dashboard reports `is_stale`). Retrying a POST creates a new investigation.
 - No authentication or rate limiting per client. Add both before exposing the API.
 - The concurrency cap is per worker process.
+- Database statements time out after 15 seconds by default. Override with
+  `GEO_DB_STATEMENT_TIMEOUT_MS` if the database needs more time; keep it below
+  the request/proxy timeout.
 - Python 3.9 is past end of life, and pinned packages stay at their last 3.9 releases.
   `pip-audit` (28 Nov 2026) reports 5 advisories for Starlette 0.49.3. Fixed releases are
   1.x; 1.3.1 needs Python 3.10+. They concern `request.url` reconstruction, form parsing,

@@ -18,23 +18,25 @@ class Settings(BaseSettings):
     db_max_overflow: int = Field(5, ge=0)
     db_pool_timeout_s: float = Field(5.0, gt=0)
     db_connect_timeout_s: int = Field(5, ge=2)  # libpq minimum is 2
-    db_statement_timeout_ms: int = Field(5000, gt=0)
+    db_statement_timeout_ms: int = Field(15000, gt=0)
     db_lock_timeout_ms: int = Field(3000, gt=0)
     db_idle_tx_timeout_ms: int = Field(15000, gt=0)
 
     # Outbound HTTP (Agent 3)
-    http_connect_timeout_s: float = Field(3.0, gt=0)
-    http_read_timeout_s: float = Field(6.0, gt=0)
+    http_connect_timeout_s: float = Field(3.0, gt=0, le=10)
+    http_read_timeout_s: float = Field(6.0, gt=0, le=15)
     http_max_bytes: int = Field(8 * 1024 * 1024, gt=0)
     http_max_redirects: int = Field(3, ge=0)
     http_user_agent: str = "GeoAuditBot/0.1"
 
     # Pipeline budgets
-    pipeline_timeout_s: float = Field(45.0, gt=0)
-    pipeline_reserve_s: float = Field(8.0, ge=0)  # kept back for Agent 4 and DB writes
+    # The POST endpoint runs the four-agent pipeline synchronously. Leave enough
+    # bounded time for storefronts that need several sequential product fetches.
+    pipeline_timeout_s: float = Field(120.0, gt=0, le=240)
+    pipeline_reserve_s: float = Field(12.0, ge=0, le=30)  # Agent 4 and final DB writes
     max_concurrent_pipelines: int = Field(4, ge=1)  # per worker process
-    max_sitemaps: int = Field(6, ge=1)
-    max_products: int = Field(8, ge=1)
+    max_sitemaps: int = Field(6, ge=1, le=12)
+    max_products: int = Field(8, ge=1, le=12)
     enable_simulated_visibility: bool = False
     gemini_api_keys: str = Field(
         "",

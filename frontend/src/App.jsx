@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
-import { createInvestigation, getDashboard } from './api.js'
+import { createInvestigation, getDashboard, getInvestigationStatus } from './api.js'
 import AlertBanner from './components/AlertBanner.jsx'
 import AuditProgressView from './components/AuditProgressView.jsx'
+import DashboardView from './components/DashboardView.jsx'
 import NewAuditView from './components/NewAuditView.jsx'
 import PastAuditsView from './components/PastAuditsView.jsx'
 import ReportView from './components/ReportView.jsx'
@@ -14,11 +15,15 @@ import {
   saveRecoverableAudit,
   setReportIdInUrl,
 } from './lib/history.js'
+import { applyTheme, getInitialTheme } from './lib/theme.js'
 
 export default function App() {
-  const [view, setView] = useState('new') // new | progress | report | history
-  const [progressPhase, setProgressPhase] = useState('running') // running | loading | error
+  const [theme, setTheme] = useState(() => getInitialTheme())
+  const [view, setView] = useState('dashboard') // dashboard | new | progress | report | history
+  const [progressPhase, setProgressPhase] = useState('running') // running | loading | ready | error
   const [auditMeta, setAuditMeta] = useState(null)
+  const [completedDashboard, setCompletedDashboard] = useState(null)
+  const [liveStatus, setLiveStatus] = useState(null)
   const [dashboard, setDashboard] = useState(null)
   const [history, setHistory] = useState(() => loadHistory())
   const [error, setError] = useState(null)
@@ -26,11 +31,20 @@ export default function App() {
   const [prefill, setPrefill] = useState(null)
   const inFlight = useRef(false)
 
-  const busy = view === 'progress' && progressPhase !== 'error'
+  useEffect(() => {
+    applyTheme(theme)
+  }, [theme])
+
+  function toggleTheme() {
+    setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))
+  }
+
+  const busy = view === 'progress' && (progressPhase === 'running' || progressPhase === 'loading')
 
   async function loadReport(id, metaHint = null) {
     setError(null)
     setRecoverableId(id)
+    setCompletedDashboard(null)
     if (metaHint) setAuditMeta(metaHint)
     setView('progress')
     setProgressPhase('loading')
@@ -65,9 +79,10 @@ export default function App() {
     if (inFlight.current) return
     inFlight.current = true
     setError(null)
-    setDashboard(null)
+    setCompletedDashboard(null)
+    setLiveStatus(null)
     setRecoverableId(null)
-    setAuditMeta(values)
+    setAuditMeta({ ...values, startedAt: new Date().toISOString() })
     setPrefill(values)
     setView('progress')
     setProgressPhase('running')
@@ -75,7 +90,7 @@ export default function App() {
     try {
       let created
       try {
-        created = await createInvestigation(values)
+        created = await createInvestigation({ ...values, asyncMode: true })
       } catch (caught) {
         const failedId = caught?.details?.investigation_id ?? null
         if (failedId) {
@@ -94,7 +109,6 @@ export default function App() {
         throw caught
       }
 
-      // Immediately capture the created ID before fetching the full dashboard.
       setHistory(
         saveRecoverableAudit({
           id: created.id,
@@ -107,13 +121,26 @@ export default function App() {
       )
       setReportIdInUrl(created.id)
       setRecoverableId(created.id)
-      setProgressPhase('loading')
 
+      if (created?.status === 'running' || created?.status === 'pending') {
+        const pollStart = Date.now()
+        while (Date.now() - pollStart < 300_000) {
+          await new Promise((resolve) => setTimeout(resolve, 1500))
+          const snap = await getInvestigationStatus(created.id)
+          setLiveStatus(snap)
+          if (snap?.status && snap.status !== 'running' && snap.status !== 'pending') {
+            break
+          }
+        }
+      }
+
+      setProgressPhase('loading')
       const data = await getDashboard(created.id)
       setDashboard(data)
+      setCompletedDashboard(data)
       setHistory(saveAuditFromDashboard(data))
       setRecoverableId(null)
-      setView('report')
+      setProgressPhase('ready')
     } catch (caught) {
       setError(caught)
       setProgressPhase('error')
@@ -125,7 +152,7 @@ export default function App() {
   function handleNavigate(nextView) {
     if (busy) return
     setError(null)
-    if (nextView === 'new') {
+    if (nextView === 'dashboard' || nextView === 'new') {
       setReportIdInUrl(null)
     } else if (nextView === 'report' && dashboard?.investigation?.id) {
       setReportIdInUrl(dashboard.investigation.id)
@@ -153,16 +180,18 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 antialiased">
+    <div className="app-backdrop min-h-screen text-[#172033] transition-colors duration-200 antialiased dark:text-[#F8FAFC]">
       <TopNav
         activeView={view === 'progress' ? 'new' : view}
         hasReport={Boolean(dashboard)}
         historyCount={history.length}
         busy={busy}
+        theme={theme}
+        onToggleTheme={toggleTheme}
         onNavigate={handleNavigate}
       />
 
-      <main className="mx-auto max-w-5xl px-4 py-8 sm:px-6">
+      <main className="mx-auto max-w-6xl px-4 py-7 sm:px-6 lg:py-9">
         {error && view !== 'progress' && (
           <div className="mb-6">
             <AlertBanner error={error} onDismiss={() => setError(null)}>
@@ -179,6 +208,16 @@ export default function App() {
           </div>
         )}
 
+        {view === 'dashboard' && (
+          <DashboardView
+            history={history}
+            busy={busy}
+            onStartNewAudit={() => handleNavigate('new')}
+            onOpenReport={handleOpenFromHistory}
+            onOpenHistory={() => handleNavigate('history')}
+          />
+        )}
+
         {view === 'new' && (
           <NewAuditView
             onSubmit={runAudit}
@@ -193,8 +232,11 @@ export default function App() {
           <AuditProgressView
             auditMeta={auditMeta}
             phase={progressPhase}
+            completedDashboard={completedDashboard}
+            liveStatus={liveStatus}
             error={error}
             recoverableId={recoverableId}
+            onViewReport={() => setView('report')}
             onOpenSaved={(id) => loadReport(id, auditMeta)}
             onOpenHistory={() => handleNavigate('history')}
             onBackToNew={() => handleNavigate('new')}
@@ -215,6 +257,7 @@ export default function App() {
             activeReportId={dashboard?.investigation?.id ?? null}
             busy={busy}
             onOpenReport={handleOpenFromHistory}
+            onRunAgainFromHistory={handleRunAgain}
             onStartNewAudit={() => handleNavigate('new')}
           />
         )}

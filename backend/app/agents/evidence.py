@@ -30,23 +30,30 @@ from app.models import SourceType
 from app.services.brands import BrandSource
 from app.services.deadline import DeadlineExceeded
 from app.services.fetcher import FetchError, SafeFetcher
+from app.services.gemini_keys import KeyCooldownPool
 
 logger = logging.getLogger("geo.evidence")
 IST = timezone(timedelta(hours=5, minutes=30))
 
 
-def _try_gemini_keys(api_keys: Sequence[str], operation):
-    """Retry a Gemini operation with each configured key without logging secrets."""
+def _try_gemini_keys(
+    api_keys: Sequence[str],
+    operation,
+    cooldown_pool: Optional[KeyCooldownPool] = None,
+):
+    """Retry a Gemini operation across non-cooled-down keys without logging secrets."""
+    pool = cooldown_pool or KeyCooldownPool(api_keys)
     last_error = None
-    for index, api_key in enumerate(api_keys, start=1):
+    for index, api_key in pool.available_keys(scope="all"):
         try:
             return operation(api_key)
         except Exception as exc:
             last_error = exc
-            logger.warning("Gemini request failed with configured key %d; trying another key (%s).", index, exc)
+            pool.mark_failure(api_key, exc, scope="all")
+            logger.warning("Gemini request failed with configured key %d; trying another key (%s).", index + 1, exc)
     if last_error:
         raise last_error
-    return None
+    raise RuntimeError("All configured Gemini API keys are in cooldown.")
 
 _TRACKING_QUERY_EXACT = frozenset({
     "srsltid", "gad_source", "gad_campaignid", "gbraid", "gclid", "irclickid",
@@ -95,11 +102,17 @@ class ProductEvidence:
     schema_audit_labels: Dict[str, str] = field(default_factory=dict)
     evidence_method: str = "jsonld"
     confidence: float = 0.0
+    visible_text: str = ""
+    hidden_text: str = ""
+    structured_data: Dict[str, Any] = field(default_factory=dict)
+    criteria_results: List[Dict[str, Any]] = field(default_factory=list)
+    fetch_status: str = "clear"
 
 
 @dataclass
 class EvidenceResult:
     records: List[ProductEvidence] = field(default_factory=list)
+    auxiliary_records: List[ProductEvidence] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
     diagnostics: Dict[str, Any] = field(default_factory=dict)
 
@@ -165,13 +178,77 @@ def _is_candidate_url(url: str, fetcher: SafeFetcher) -> bool:
 
 
 _CATEGORY_SYNONYMS = {
-    "shoe": {"shoe", "shoes", "sneaker", "sneakers", "footwear", "trainer", "trainers"},
+    "shoe": {
+        "shoe", "shoes", "sneaker", "sneakers", "footwear", "trainer", "trainers",
+        "sandal", "sandals", "slipper", "slippers", "clog", "clogs", "loafer", "loafers",
+        "boot", "boots", "runner", "runners", "floater", "floaters", "chappal", "chappals",
+        "moccasin", "moccasins", "heel", "heels", "flat", "flats", "flipflop", "flipflops",
+    },
     "boot": {"boot", "boots"},
     "running": {"run", "running", "runner", "runners"},
     "men": {"men", "mens", "male"},
     "women": {"women", "womens", "female"},
+    "electronics": {
+        "electronic", "electronics", "earbud", "earbuds", "headphone", "headphones",
+        "earphone", "earphones", "speaker", "speakers", "soundbar", "neckband",
+        "smartwatch", "watch", "watches", "charger", "powerbank", "audio",
+        "laptop", "laptops", "phone", "smartphone", "tablet", "camera", "tv", "gadget",
+    },
+    "fashion": {
+        "fashion", "apparel", "clothing", "clothes", "wear", "shirt", "shirts",
+        "tshirt", "tshirts", "tee", "jacket", "jackets", "hoodie", "hoodies",
+        "jeans", "trouser", "trousers", "pant", "pants", "dress", "dresses",
+        "kurta", "kurtas", "shorts", "tracksuit", "activewear", "sportswear",
+    },
+    "beauty": {
+        "beauty", "personal", "care", "skincare", "haircare", "cosmetic", "cosmetics",
+        "serum", "cream", "cleanser", "moisturizer", "grooming", "fragrance",
+        "perfume", "shampoo", "conditioner", "lotion", "facewash", "sunscreen",
+    },
+    "health": {
+        "health", "wellness", "supplement", "supplements", "vitamin", "vitamins",
+        "protein", "nutrition", "ayurveda", "ayurvedic", "immunity", "probiotic",
+    },
+    "home": {
+        "home", "furniture", "sofa", "chair", "table", "desk", "bed", "mattress",
+        "decor", "kitchen", "lighting", "lamp", "wardrobe", "cabinet", "shelf",
+    },
+    "food": {
+        "food", "foods", "beverage", "beverages", "coffee", "tea", "snack", "snacks",
+        "drink", "drinks", "chocolate", "juice", "biscuit", "cookies", "cereal",
+    },
+    "sports": {
+        "sport", "sports", "fitness", "gym", "workout", "yoga", "training",
+        "athletic", "cricket", "football", "badminton", "cycling", "bicycle", "running",
+        "shoe", "shoes", "sneakers", "trainer", "trainers",
+    },
+    "automotive": {
+        "automotive", "auto", "car", "bike", "motorcycle", "helmet", "helmets",
+        "tyre", "tyres", "tire", "tires", "dashcam", "lubricant", "engine",
+    },
 }
-_CATEGORY_STOP = frozenset({"for", "and", "with", "in", "of", "the", "a", "an", "s"})
+_BROAD_CATEGORY_CANONICAL = {
+    "footwear": "shoe",
+    "shoes": "shoe",
+    "sneakers": "shoe",
+    "trainers": "shoe",
+    "electronic": "electronics",
+    "apparel": "fashion",
+    "clothing": "fashion",
+    "cosmetics": "beauty",
+    "skincare": "beauty",
+    "wellness": "health",
+    "furniture": "home",
+    "beverages": "food",
+    "fitness": "sports",
+    "auto": "automotive",
+}
+_UMBRELLA_CATEGORY_TOKENS = frozenset({
+    "footwear", "electronics", "electronic", "fashion", "apparel", "clothing",
+    "beauty", "cosmetics", "skincare", "health", "wellness", "home", "furniture",
+    "food", "beverages", "sports", "fitness", "automotive", "auto",
+})
+_CATEGORY_STOP = frozenset({"for", "and", "with", "in", "of", "the", "a", "an", "s", "personal", "care"})
 
 
 def _has_category_terms(category: str, evidence: str) -> bool:
@@ -179,8 +256,19 @@ def _has_category_terms(category: str, evidence: str) -> bool:
     concepts = [t for t in re.findall(r"[a-z0-9]+", category.lower()) if t not in _CATEGORY_STOP]
     if not concepts:
         return False
+
+    # Broad umbrella categories (e.g. "footwear", "fashion & apparel", "beauty & personal care")
+    # match if any token from that umbrella family appears, whereas specific qualifiers like
+    # "running shoes" require every concept ("running" AND "shoe") to match.
+    if all(t in _UMBRELLA_CATEGORY_TOKENS for t in concepts):
+        umbrella_tokens: set = set()
+        for t in concepts:
+            fam = _BROAD_CATEGORY_CANONICAL.get(t, t)
+            umbrella_tokens |= _CATEGORY_SYNONYMS.get(fam, {t})
+        return bool(source_tokens.intersection(umbrella_tokens))
+
     for token in concepts:
-        canonical = {"shoes": "shoe", "boots": "boot", "sneakers": "shoe", "trainers": "shoe"}.get(token, token)
+        canonical = _BROAD_CATEGORY_CANONICAL.get(token, {"boots": "boot"}.get(token, token))
         singular = canonical[:-1] if canonical.endswith("s") and len(canonical) > 3 else canonical
         equivalents = _CATEGORY_SYNONYMS.get(canonical, {token, singular, singular + "s"})
         if not source_tokens.intersection(equivalents):
@@ -470,23 +558,27 @@ def _links_from_storefront(
             diagnostics["static_crawl"] = {"status": "blocked", "http_status": exc.status_code, "url": start_url}
 
     if diagnostics is not None:
-        diagnostics["rendered_crawl"] = {"status": "attempted", "url": start_url}
+        existing_rc = diagnostics.setdefault("rendered_crawl", {})
+        existing_rc.setdefault("product_pages_attempted", 0)
+        existing_rc.setdefault("product_pages_fetched", 0)
+        existing_rc.setdefault("product_pages_failed", 0)
+        existing_rc.update({"status": "attempted", "url": start_url})
     try:
         final_url, body = fetcher.get_rendered(start_url)
     except FetchError as pw_exc:
         logger.warning("Playwright fallback skipped for %s (%s)", start_url, pw_exc)
         if diagnostics is not None:
-            diagnostics["rendered_crawl"] = {"status": "failed", "reason": str(pw_exc), "url": start_url}
+            diagnostics["rendered_crawl"].update({"status": "failed", "reason": str(pw_exc), "url": start_url})
         if warnings is not None and not body:
             warnings.append("JS storefront fallback unavailable ({}): {}".format(pw_exc, start_url))
         return [], False
     soup = BeautifulSoup(body, "html.parser")
     links = _extract_links_from_soup(soup, final_url, fetcher, robots, settings)
     if diagnostics is not None:
-        diagnostics["rendered_crawl"] = {
+        diagnostics["rendered_crawl"].update({
             "status": "success", "url": final_url, "links_found": len(links),
             "page_looks_like_pdp": (not links and _looks_like_pdp_bytes(body)),
-        }
+        })
     return links, (not links and _looks_like_pdp_bytes(body))
 
 
@@ -616,7 +708,8 @@ def _select_category_urls_with_gemini(
     prompt = (
         f"You are auditing an e-commerce storefront for the product category '{category}'.\n"
         f"Select up to {limit} URLs from the candidate list below that appear to be individual product detail pages "
-        f"belonging to '{category}' (exclude category hubs, accessories, or unrelated product lines).\n"
+        f"belonging to '{category}', including valid subcategories (for example, running shoes, sneakers, sandals, "
+        f"walking shoes, slippers, clogs, and loafers all belong to 'footwear') — exclude category hubs, unrelated accessories, or unrelated product lines.\n"
         f"Return ONLY exact URLs copied verbatim from the candidate list.\n\n"
         f"Candidate URLs:\n{numbered}"
     )
@@ -650,6 +743,7 @@ def discover_product_urls(
     warnings: List[str],
     target_url: Optional[str] = None,
     diagnostics: Optional[Dict[str, Any]] = None,
+    cooldown_pool: Optional[KeyCooldownPool] = None,
 ) -> List[str]:
     diagnostics = diagnostics if diagnostics is not None else {}
     diagnostics.setdefault("robots", {"status": "not_attempted"})
@@ -667,7 +761,7 @@ def discover_product_urls(
     except FetchError as exc:
         robots_blocked = True
         diagnostics["robots"] = {"status": "blocked_or_unavailable", "http_status": exc.status_code, "reason": str(exc)}
-        warnings.append("robots.txt unavailable ({}); switching to search-grounded discovery.".format(exc))
+        warnings.append("robots.txt unavailable ({}); direct storefront crawling limited.".format(exc))
 
     target_was_fetched = False
     target_has_path = bool(target_url and urlsplit(target_url).path not in ("", "/"))
@@ -741,8 +835,7 @@ def discover_product_urls(
 
     selected: List[str] = []
     gemini_filter_failed = False
-    if not api_keys:
-        diagnostics["search_grounding"] = {"status": "unavailable", "reason": "No Gemini API key is configured."}
+    diagnostics["search_grounding"] = {"status": "disabled", "reason": "Direct storefront discovery mode enabled."}
     if candidates and api_keys and not robots_blocked:
         try:
             selected = _try_gemini_keys(
@@ -750,84 +843,36 @@ def discover_product_urls(
                 lambda key: _select_category_urls_with_gemini(
                     candidates[:40], category, settings.max_products, key
                 ),
+                cooldown_pool=cooldown_pool,
             )
             if len(selected) >= 3:
                 return selected
-            if not selected:
-                warnings.append(
-                    "Early sitemap/storefront candidates did not match the category; falling back to search grounding."
-                )
         except Exception as exc:
             gemini_filter_failed = True
             diagnostics["category_filter"] = {"status": "failed", "reason": str(exc)}
             logger.warning("Gemini URL category filtering failed (%s); using candidate slice.", exc)
             selected = []
 
-    if api_keys and domain and (robots_blocked or not candidates or len(selected) < 3):
+    if robots_blocked and target_has_path and fetcher.is_allowed(target_url):
         try:
-            diagnostics["search_grounding"] = {"status": "attempted", "domain": domain}
-            grounded: List[str] = []
-            grounding_error = None
-            for api_key in api_keys:
-                try:
-                    grounded = _discover_via_search_grounding(domain, category, fetcher, api_key, limit=10)
-                    if grounded:
-                        break
-                except Exception as exc:
-                    grounding_error = exc
-                    logger.warning("Gemini search grounding failed with a configured key (%s); trying another.", exc)
-            if not grounded and grounding_error:
-                raise grounding_error
-            merged = list(selected)
-            for url in grounded:
-                if url not in merged:
-                    merged.append(url)
-            if merged:
-                diagnostics["search_grounding"] = {"status": "urls_found", "urls_found": len(grounded)}
-                # Grounding frequently returns category/collection pages. Expand
-                # them into product links before returning URLs for PDP extraction.
-                direct, collections = [], []
-                for url in merged:
-                    if brand.product_path.search(urlsplit(url).path):
-                        direct.append(url)
-                    else:
-                        collections.append(url)
-                expanded = list(direct)
-                for collection_url in collections:
-                    try:
-                        links, is_pdp = _links_from_storefront(
-                            fetcher, robots, settings, collection_url, warnings=warnings, diagnostics=diagnostics
-                        )
-                        if is_pdp:
-                            expanded.append(collection_url)
-                        expanded.extend(links)
-                    except (FetchError, DeadlineExceeded) as exc:
-                        warnings.append("Grounded collection skipped ({}): {}".format(exc, collection_url))
-                expanded = list(dict.fromkeys(u for u in expanded if _is_candidate_url(u, fetcher)))
-                if expanded:
-                    try:
-                        selected_expanded = _try_gemini_keys(
-                            api_keys,
-                            lambda key: _select_category_urls_with_gemini(
-                                expanded[:40], category, settings.max_products, key
-                            ),
-                        )
-                        if selected_expanded:
-                            return selected_expanded[: settings.max_products]
-                    except Exception as exc:
-                        logger.warning("Expanded URL category filtering failed (%s).", exc)
-            else:
-                diagnostics["search_grounding"] = {"status": "no_results", "urls_found": 0}
-        except Exception as exc:
-            diagnostics["search_grounding"] = {"status": "failed", "reason": str(exc)}
-            logger.warning("Search-grounded discovery failed (%s).", exc)
-            if not selected:
-                warnings.append("Search-grounded URL discovery failed: " + str(exc))
+            links, target_is_pdp = _links_from_storefront(
+                fetcher, None, settings, target_url, warnings=warnings, diagnostics=diagnostics
+            )
+            for link in links:
+                if _is_candidate_url(link, fetcher) and link not in selected:
+                    selected.append(link)
+            if target_is_pdp and _is_candidate_url(target_url, fetcher) and target_url not in selected:
+                selected.insert(0, _clean_candidate_url(target_url))
+        except (FetchError, DeadlineExceeded) as exc:
+            warnings.append("Target storefront fallback skipped ({}): {}".format(exc, target_url))
 
     if selected:
         return selected[: settings.max_products]
 
     if candidates and api_keys and not gemini_filter_failed:
+        local_matches = [url for url in candidates if _locally_matches_category(category, "", url)]
+        if local_matches:
+            return local_matches[: settings.max_products]
         diagnostics["category_filter"] = {"status": "no_category_match", "candidates_checked": len(candidates)}
         warnings.append("No candidate product URLs matched the category.")
         return []
@@ -1033,13 +1078,13 @@ def extract_product(
     material = _text(data.get("material")) or _property(data, ("material",))
     cushioning = _property(data, ("cushion", "midsole", "insole", "footbed"))
 
-    gaps: List[str] = [] if product_json else ["product_jsonld"]
-    if (jsonld_price if product_json else offer_or_hydration_price) is None and brand.sells_in_inr:
-        gaps.append("price")
-
+    gaps: List[str] = []
     extracted_specs: Dict[str, Optional[str]] = {}
-    if expected_attributes:
-        for attr in expected_attributes:
+    criteria_to_check = [str(attr).strip().lower() for attr in (expected_attributes or ()) if str(attr).strip()]
+    if criteria_to_check:
+        if not product_json:
+            gaps.append("product_jsonld")
+        for attr in criteria_to_check:
             val = _jsonld_attr_value(product_json, attr) if product_json else None
             if not val and data:
                 val = _jsonld_attr_value(data, attr)
@@ -1047,21 +1092,26 @@ def extract_product(
                 extracted_specs[attr] = val
             if not product_json or not _jsonld_attr_value(product_json, attr):
                 gaps.append(attr)
-    else:
-        if material is None:
-            gaps.append("material")
-        if cushioning is None:
-            gaps.append("cushioning_spec")
 
-    description = " ".join(
-        filter(None, [str(data.get("description") or ""), _meta(soup, "og:description", "description")])
-    )
+    visible_text = _visible_description(soup)
+    visible_specs = _visible_specs_from_text(visible_text, expected_attributes or ())
+    # Product descriptions embedded in hydration data are part of the page's
+    # shopper-facing copy in common storefront templates; do not treat bare
+    # hydration attributes as visible copy unless they occur in page text.
+    hydration_description = _text(data.get("description")) if data is not product_json else None
+    if hydration_description:
+        visible_text = " ".join((visible_text, hydration_description))
+        visible_specs.update(_visible_specs_from_text(hydration_description, expected_attributes or ()))
+    visible_material_match = _MATERIAL.search(visible_text)
+    visible_cushion_match = _CUSHION.search(visible_text)
+    if visible_material_match:
+        visible_specs.setdefault("material", visible_material_match.group(1).lower())
+    if visible_cushion_match:
+        visible_specs.setdefault("cushioning_spec", visible_cushion_match.group(1).lower())
     if material is None:
-        match = _MATERIAL.search(description)
-        material = match.group(1).lower() if match else None
+        material = visible_specs.get("material")
     if cushioning is None:
-        match = _CUSHION.search(description)
-        cushioning = match.group(1).lower() if match else None
+        cushioning = visible_specs.get("cushioning_spec")
     if material and "material" not in extracted_specs:
         extracted_specs["material"] = material
     if cushioning and "cushioning_spec" not in extracted_specs:
@@ -1069,11 +1119,20 @@ def extract_product(
 
     audit_labels = build_schema_audit_labels(
         gaps,
-        extracted_specs,
-        price=price,
-        material=material,
-        cushioning_spec=cushioning,
+        visible_specs,
+        price=_extract_visible_inr_price(soup, brand.sells_in_inr),
+        material=visible_specs.get("material"),
+        cushioning_spec=visible_specs.get("cushioning_spec"),
     )
+    for gap in gaps:
+        if gap in ("product_jsonld", "name", "url", "price"):
+            continue
+        if audit_labels.get(gap, "").lower().startswith("missing"):
+            extracted_specs.pop(gap, None)
+            if gap == "material":
+                material = None
+            elif gap in ("cushioning", "cushioning_spec"):
+                cushioning = None
 
     return ProductEvidence(
         source_url=url,
@@ -1090,30 +1149,144 @@ def extract_product(
     )
 
 
+def _normalize_evidence_text(value: str) -> str:
+    return " ".join(re.findall(r"[a-z0-9]+", str(value or "").casefold()))
+
+
+def verify_quotes_on_page(quotes: Sequence[str], page_text: str) -> Tuple[List[str], List[str]]:
+    """Verify verbatim/normalized quotes actually appear in fetched page content."""
+    norm_page = _normalize_evidence_text(page_text)
+    verified: List[str] = []
+    rejected: List[str] = []
+    for raw in quotes:
+        quote = " ".join(str(raw or "").split()).strip()
+        if not quote:
+            continue
+        norm_quote = _normalize_evidence_text(quote)
+        if norm_quote and norm_quote in norm_page:
+            verified.append(quote)
+        else:
+            rejected.append(quote)
+    return verified, rejected
+
+
+def _unclear_visible_hint(visible_text: str, criterion: str) -> Optional[str]:
+    """Detect when a criterion term appears in visible copy without concrete spec evidence."""
+    tokens = [t for t in criterion.lower().split("_") if len(t) > 2]
+    if not tokens:
+        return None
+    lower = visible_text.lower()
+    if all(tok in lower for tok in tokens):
+        for chunk in re.split(r"[|;\n.]", visible_text):
+            if all(tok in chunk.lower() for tok in tokens):
+                cleaned = _text(chunk)
+                if cleaned:
+                    return cleaned
+    return None
+
+
+def evaluate_criteria_on_page(
+    visible_text: str,
+    hidden_text: str,
+    structured_data: Optional[Dict[str, Any]],
+    criteria: Sequence[str],
+    labels: Optional[Dict[str, str]] = None,
+    visible_specs: Optional[Dict[str, Optional[str]]] = None,
+) -> List[Dict[str, Any]]:
+    """Classify each criterion strictly across separate visible, hidden, and structured layers."""
+    structured = structured_data if isinstance(structured_data, dict) else {}
+    label_map = labels or {}
+    vis_specs = visible_specs if visible_specs is not None else _visible_specs_from_text(visible_text, criteria)
+    results: List[Dict[str, Any]] = []
+    for attr in criteria:
+        key = str(attr or "").strip().lower()
+        if not key:
+            continue
+        visible_value = vis_specs.get(key)
+        schema_value = _jsonld_attr_value(structured, key) if structured else None
+        hidden_value = _visible_specs_from_text(hidden_text, [key]).get(key) or _unclear_visible_hint(hidden_text, key)
+        hint_value = None if visible_value else _unclear_visible_hint(visible_text, key)
+
+        if visible_value:
+            status = "clear"
+        elif hint_value:
+            status = "unclear"
+        elif hidden_value:
+            status = "hidden"
+        elif schema_value:
+            status = "schema_only"
+        else:
+            status = "not_found"
+
+        results.append(
+            {
+                "criterion": key,
+                "status": status,
+                "visible_value": visible_value or hint_value,
+                "hidden_value": hidden_value,
+                "schema_value": schema_value,
+                "label": label_map.get(key, ""),
+            }
+        )
+    return results
+
+
+def _visible_specs_from_text(text: str, attributes: Sequence[str]) -> Dict[str, str]:
+    """Extract only simple label/value facts from rendered text, never hydration scripts."""
+    visible: Dict[str, str] = {}
+    aliases = {
+        "battery_life": r"battery\s*life",
+        "noise_cancellation": r"noise\s*cancellation",
+        "key_specifications": r"key\s*specifications?",
+        "dimensions_or_capacity": r"dimensions?|capacity",
+        "material_or_build": r"material|build",
+        "warranty": r"warranty",
+    }
+    for attribute in attributes:
+        key = str(attribute or "").strip().lower()
+        if not key:
+            continue
+        label = aliases.get(key, re.escape(key.replace("_", " ")))
+        match = re.search(r"(?:^|[|;\n])\s*(?:{})(?:\s*[:\-–]\s*)([^|;\n]{{1,120}})".format(label), text, re.IGNORECASE)
+        if match:
+            value = _text(match.group(1))
+            if value:
+                visible[key] = value
+    return visible
+
+
 def build_schema_audit_labels(
     gaps: Sequence[str],
     extracted_specs: Dict[str, Optional[str]],
     price: Optional[Decimal] = None,
     material: Optional[str] = None,
     cushioning_spec: Optional[str] = None,
+    visible_specs: Optional[Dict[str, Optional[str]]] = None,
 ) -> Dict[str, str]:
     """Generate explicit GEO audit labels distinguishing visible-text extraction from total absence."""
     labels: Dict[str, str] = {}
+    visible_specs = extracted_specs if visible_specs is None else visible_specs
     for gap in gaps:
         if gap == "product_jsonld":
             labels[gap] = "No product JSON-LD schema"
             continue
         pretty = "Cushioning" if gap == "cushioning_spec" else gap.replace("_spec", "").replace("_", " ").title()
+        if gap == "name":
+            labels[gap] = "Product name missing from Product JSON-LD"
+            continue
+        if gap == "url":
+            labels[gap] = "Product URL missing from Product JSON-LD"
+            continue
         if gap == "price":
             has_visible = price is not None
         elif gap == "material":
-            has_visible = bool(extracted_specs.get("material") or material)
+            has_visible = bool(visible_specs.get("material") or material)
         elif gap == "cushioning_spec":
             has_visible = bool(
-                extracted_specs.get("cushioning_spec") or extracted_specs.get("cushioning") or cushioning_spec
+                visible_specs.get("cushioning_spec") or visible_specs.get("cushioning") or cushioning_spec
             )
         else:
-            has_visible = bool(extracted_specs.get(gap))
+            has_visible = bool(visible_specs.get(gap))
         if has_visible:
             labels[gap] = f"{pretty}: Present in text, missing from JSON-LD schema"
         else:
@@ -1125,6 +1298,8 @@ def _visible_description(soup: BeautifulSoup) -> str:
     clone = BeautifulSoup(str(soup), "html.parser")
     for tag in clone(["script", "style", "noscript", "svg", "nav", "footer", "header", "aside"]):
         tag.decompose()
+    for hidden in clone.select('[hidden], [aria-hidden="true"], [style*="display:none"], [style*="display: none"]'):
+        hidden.decompose()
     root = clone.find("main") or clone.find("article") or clone.body or clone
     chunks: List[str] = []
     seen = set()
@@ -1139,15 +1314,58 @@ def _visible_description(soup: BeautifulSoup) -> str:
     return text[:1500]
 
 
-def _page_context(url: str, html: bytes, record: ProductEvidence) -> Dict[str, Any]:
+def _page_context(
+    url: str,
+    html: bytes,
+    record: ProductEvidence,
+    expected_attributes: Sequence[str] = (),
+    sells_in_inr: bool = True,
+    page_role: str = "official_product",
+) -> Dict[str, Any]:
     soup = BeautifulSoup(html, "html.parser")
-    product_json = _find_product(soup) or _hydration_product_data(soup)
+    structured_product = _find_product(soup)
+    product_json = structured_product or _hydration_product_data(soup)
     page_title = _text(soup.title.get_text(" ", strip=True) if soup.title else None) or record.product_name
+    visible_text = _visible_description(soup)
+    hidden_text = " ".join(
+        " ".join(node.stripped_strings)
+        for node in soup.select('[hidden], [aria-hidden="true"], [style*="display:none"], [style*="display: none"]')
+    )[:1500]
+    hydration_description = _text(product_json.get("description")) if structured_product is None and product_json else None
+    if hydration_description:
+        visible_text = " ".join((visible_text, hydration_description))
+    visible_specs = _visible_specs_from_text(visible_text, expected_attributes)
+    material_match = _MATERIAL.search(visible_text)
+    cushioning_match = _CUSHION.search(visible_text)
+    if material_match:
+        visible_specs.setdefault("material", material_match.group(1).lower())
+    if cushioning_match:
+        visible_specs.setdefault("cushioning_spec", cushioning_match.group(1).lower())
+    structured_payload = dict(product_json) if isinstance(product_json, dict) else {}
+    structured_payload.setdefault("page_role", page_role)
+    criteria_results = evaluate_criteria_on_page(
+        visible_text=visible_text,
+        hidden_text=hidden_text,
+        structured_data=structured_product or structured_payload,
+        criteria=expected_attributes,
+        labels=record.schema_audit_labels,
+        visible_specs=visible_specs,
+    )
+    record.visible_text = visible_text[:1500]
+    record.hidden_text = hidden_text[:1500]
+    record.structured_data = structured_payload
+    record.criteria_results = criteria_results
+    record.fetch_status = "clear" if not criteria_results else (
+        "clear" if any(row["status"] == "clear" for row in criteria_results) else criteria_results[0]["status"]
+    )
     return {
         "url": url,
         "title": page_title,
         "jsonld": json.dumps(product_json, ensure_ascii=False)[:1500] if product_json else "",
-        "visible_text": _visible_description(soup),
+        "visible_text": visible_text,
+        "hidden_text": hidden_text,
+        "visible_specs": visible_specs,
+        "visible_price": _extract_visible_inr_price(soup, sells_in_inr),
         "record": record,
     }
 
@@ -1176,7 +1394,7 @@ def _enrich_and_filter_with_gemini(
 You are an e-commerce product auditor verifying crawled pages for the target category: '{category}'.
 
 TASKS:
-1. Set `is_valid_category` to true ONLY if the item genuinely belongs to '{category}'. Reject unrelated items, accessories, or different product categories (set `is_valid_category = false`).
+1. Set `is_valid_category` to true ONLY if the item genuinely belongs to '{category}' or one of its direct product subcategories (for example, running shoes, sneakers, sandals, walking shoes, slippers, clogs, or boots are valid for 'footwear'). Reject unrelated items, accessories (like socks/laces/bags for footwear), or different product categories (set `is_valid_category = false`).
 2. For every true decision, copy a short exact `category_evidence` phrase from that page's supplied title, JSON-LD or visible text that demonstrates the requested category. Do not infer category membership from the brand or from unrelated recommendations on the page.
 3. For valid items, extract concise visible values for these expected attributes: {json.dumps(attrs)}.
    Return them in `specs` as `[{{"attribute": "<name>", "value": "<concise string or null>"}}]`.
@@ -1213,22 +1431,29 @@ Crawled pages:
             continue
         category_evidence = str(assessed.get("category_evidence") or "").strip()
         source_text = " ".join((ctx.get("title", ""), ctx.get("jsonld", ""), ctx.get("visible_text", "")))
+        normalized_quote = _normalize_evidence_text(category_evidence)
+        normalized_source = _normalize_evidence_text(source_text)
         if (
             not category_evidence
-            or category_evidence.casefold() not in source_text.casefold()
+            or not normalized_quote
+            or normalized_quote not in normalized_source
             or not _has_category_terms(category, category_evidence)
         ):
             warnings.append("Unverified product excluded: category evidence was not present in the source page: " + record.source_url)
             continue
 
         merged_specs = dict(record.extracted_specs or {})
+        visible_specs = dict(ctx.get("visible_specs") or {})
         for pair in assessed.get("specs", []) or []:
             if not isinstance(pair, dict):
                 continue
             attr_name = str(pair.get("attribute") or "").strip().lower()
             val = _text(pair.get("value"))
-            if attr_name and val:
+            normalized_value = _normalize_evidence_text(val or "")
+            visible_source = _normalize_evidence_text(ctx.get("visible_text", ""))
+            if attr_name and val and normalized_value and normalized_value in visible_source:
                 merged_specs[attr_name] = val
+                visible_specs[attr_name] = val
 
         material = (
             merged_specs.get("material")
@@ -1243,10 +1468,33 @@ Crawled pages:
         )
         audit_labels = build_schema_audit_labels(
             record.structured_gaps,
-            merged_specs,
-            price=record.price,
-            material=material,
-            cushioning_spec=cushioning,
+            visible_specs,
+            price=ctx.get("visible_price"),
+            material=visible_specs.get("material"),
+            cushioning_spec=visible_specs.get("cushioning_spec") or visible_specs.get("cushioning"),
+        )
+        for gap in record.structured_gaps or []:
+            if gap not in ("product_jsonld", "name", "url", "price") and audit_labels.get(gap, "").lower().startswith("missing"):
+                merged_specs.pop(gap, None)
+                if gap == "material":
+                    material = None
+                elif gap in ("cushioning", "cushioning_spec"):
+                    cushioning = None
+        criteria_list = list(expected_attributes) or [
+            row.get("criterion")
+            for row in (record.criteria_results or [])
+            if isinstance(row, dict) and row.get("criterion")
+        ]
+        updated_criteria = evaluate_criteria_on_page(
+            visible_text=record.visible_text or ctx.get("visible_text", ""),
+            hidden_text=record.hidden_text or ctx.get("hidden_text", ""),
+            structured_data=record.structured_data,
+            criteria=criteria_list,
+            labels=audit_labels,
+            visible_specs=visible_specs,
+        )
+        fetch_status = "clear" if not updated_criteria else (
+            "clear" if any(row["status"] == "clear" for row in updated_criteria) else updated_criteria[0]["status"]
         )
         kept.append(
             replace(
@@ -1255,6 +1503,8 @@ Crawled pages:
                 cushioning_spec=cushioning,
                 extracted_specs=merged_specs,
                 schema_audit_labels=audit_labels,
+                criteria_results=updated_criteria,
+                fetch_status=fetch_status,
             )
         )
     if diagnostics is not None:
@@ -1266,6 +1516,100 @@ Crawled pages:
     return kept
 
 
+def _inspect_non_pdp_page(
+    url: str,
+    html: bytes,
+    criteria: Sequence[str],
+    page_role: str,
+    source_type: SourceType,
+) -> ProductEvidence:
+    """Inspect a winner page or collection page using strictly separated visible, hidden, and structured layers."""
+    soup = BeautifulSoup(html, "html.parser")
+    structured_product = _find_product(soup)
+    product_json = structured_product or _hydration_product_data(soup) or {}
+    h1 = soup.find("h1")
+    title = (
+        _text(product_json.get("name"))
+        or _text(_meta(soup, "og:title"))
+        or _text(h1.get_text(" ", strip=True) if h1 else None)
+        or _text(soup.title.get_text(" ", strip=True) if soup.title else None)
+        or url
+    )
+    visible_text = _visible_description(soup)
+    hidden_text = " ".join(
+        " ".join(node.stripped_strings)
+        for node in soup.select('[hidden], [aria-hidden="true"], [style*="display:none"], [style*="display: none"]')
+    )[:1500]
+    structured_payload = dict(product_json) if isinstance(product_json, dict) else {}
+    structured_payload["page_role"] = page_role
+    criteria_results = evaluate_criteria_on_page(
+        visible_text=visible_text,
+        hidden_text=hidden_text,
+        structured_data=structured_payload,
+        criteria=criteria,
+    )
+    specs = {
+        row["criterion"]: row["visible_value"] or row["schema_value"]
+        for row in criteria_results
+        if row["visible_value"] or row["schema_value"]
+    }
+    gaps = [
+        row["criterion"]
+        for row in criteria_results
+        if row["status"] in ("not_found", "unclear", "hidden", "fetch_failed")
+    ]
+    fetch_status = "clear" if not criteria_results else (
+        "clear" if any(row["status"] == "clear" for row in criteria_results) else criteria_results[0]["status"]
+    )
+    return ProductEvidence(
+        source_url=url,
+        product_name=title[:200],
+        price=_offer_price(structured_payload, True) or _extract_visible_inr_price(soup, True),
+        material=specs.get("material"),
+        cushioning_spec=specs.get("cushioning_spec") or specs.get("cushioning"),
+        freshness_date=datetime.now(IST).date(),
+        structured_gaps=gaps,
+        source_type=source_type,
+        extracted_specs=specs,
+        schema_audit_labels=build_schema_audit_labels(gaps, specs),
+        evidence_method=page_role[:32],
+        confidence=0.85 if structured_product else 0.7,
+        visible_text=visible_text[:1500],
+        hidden_text=hidden_text[:1500],
+        structured_data=structured_payload,
+        criteria_results=criteria_results,
+        fetch_status=fetch_status,
+    )
+
+
+def _make_fetch_failed_record(
+    url: str,
+    criteria: Sequence[str],
+    page_role: str,
+    source_type: SourceType,
+    error_msg: str,
+) -> ProductEvidence:
+    return ProductEvidence(
+        source_url=url,
+        product_name=(url.rstrip("/").rsplit("/", 1)[-1] or url)[:200],
+        price=None,
+        material=None,
+        cushioning_spec=None,
+        freshness_date=datetime.now(IST).date(),
+        structured_gaps=list(criteria),
+        source_type=source_type,
+        extracted_specs={},
+        schema_audit_labels={},
+        evidence_method="fetch_failed",
+        confidence=0.0,
+        visible_text="",
+        hidden_text="",
+        structured_data={"page_role": page_role, "fetch_error": error_msg[:300]},
+        criteria_results=[{"criterion": c, "status": "fetch_failed", "visible_value": None, "hidden_value": None, "schema_value": None, "label": ""} for c in criteria],
+        fetch_status="fetch_failed",
+    )
+
+
 def collect_official_evidence(
     fetcher: SafeFetcher,
     brand: BrandSource,
@@ -1273,10 +1617,22 @@ def collect_official_evidence(
     settings: Settings,
     target_url: Optional[str] = None,
     expected_attributes: Optional[Sequence[str]] = None,
+    criteria: Optional[Sequence[str]] = None,
+    winner_urls: Optional[Sequence[str]] = None,
+    collection_urls: Optional[Sequence[str]] = None,
+    extra_urls: Optional[Sequence[str]] = None,
+    cooldown_pool: Optional[KeyCooldownPool] = None,
 ) -> EvidenceResult:
-    """Never raises for site problems: failures become warnings."""
+    """Never raises for site problems: failures become warnings and typed fetch_failed records."""
     result = EvidenceResult()
     api_keys = configured_gemini_api_keys()
+    active_criteria = list(
+        dict.fromkeys(
+            str(attr).strip().lower()
+            for attr in (criteria if criteria is not None else (expected_attributes or ()))
+            if str(attr).strip()
+        )
+    )
     result.diagnostics = {
         "robots": {"status": "not_attempted"},
         "sitemap": {"status": "not_attempted", "attempted": [], "candidate_urls": 0},
@@ -1284,6 +1640,8 @@ def collect_official_evidence(
         "static_crawl": {"status": "not_attempted", "product_pages_attempted": 0, "product_pages_fetched": 0},
         "rendered_crawl": {"status": "not_attempted", "product_pages_attempted": 0, "product_pages_fetched": 0, "product_pages_failed": 0},
         "category_filter": {"status": "not_attempted"},
+        "criteria_checked": active_criteria,
+        "failed_fetches": [],
     }
     if not brand.sells_in_inr:
         result.warnings.append(
@@ -1296,12 +1654,28 @@ def collect_official_evidence(
         urls = discover_product_urls(
             fetcher, brand, category, settings, result.warnings, target_url=target_url,
             diagnostics=result.diagnostics,
+            cooldown_pool=cooldown_pool,
         )
+        for extra in extra_urls or ():
+            if extra and extra not in urls:
+                urls.insert(0, extra)
         if not urls:
             result.warnings.append("No product URLs were found in sitemaps, storefront, or search index.")
             if result.diagnostics.get("category_filter", {}).get("status") == "not_attempted":
                 result.diagnostics["category_filter"] = {"status": "not_attempted", "reason": "No candidate product URLs were discovered."}
-        for url in urls:
+        # Discovery can return up to 40 candidates when category selection is
+        # unavailable. Bound fallback fetches to three attempts per desired PDP
+        # so mixed-category sitemaps cannot consume the whole pipeline budget.
+        crawl_attempt_limit = max(settings.max_products, settings.max_products * 2)
+        urls_to_crawl = urls[:crawl_attempt_limit]
+        result.diagnostics["static_crawl"]["candidate_urls"] = len(urls)
+        result.diagnostics["static_crawl"]["candidate_urls_deferred"] = max(
+            0, len(urls) - len(urls_to_crawl)
+        )
+        for url in urls_to_crawl:
+            if fetcher.deadline.remaining() <= 1.0:
+                result.warnings.append("Time budget reached during page inspection; saved partial product evidence.")
+                break
             try:
                 result.diagnostics["static_crawl"]["product_pages_attempted"] = result.diagnostics["static_crawl"].get("product_pages_attempted", 0) + 1
                 try:
@@ -1310,35 +1684,51 @@ def collect_official_evidence(
                 except FetchError as exc:
                     if exc.status_code not in (403, 503):
                         raise
-                    result.diagnostics["rendered_crawl"]["product_pages_attempted"] += 1
+                    result.diagnostics["rendered_crawl"]["product_pages_attempted"] = (
+                        result.diagnostics["rendered_crawl"].get("product_pages_attempted", 0) + 1
+                    )
                     try:
                         final_url, body = fetcher.get_rendered(url)
-                        result.diagnostics["rendered_crawl"]["product_pages_fetched"] += 1
+                        result.diagnostics["rendered_crawl"]["product_pages_fetched"] = (
+                            result.diagnostics["rendered_crawl"].get("product_pages_fetched", 0) + 1
+                        )
                     except FetchError as rendered_exc:
-                        result.diagnostics["rendered_crawl"]["product_pages_failed"] += 1
+                        result.diagnostics["rendered_crawl"]["product_pages_failed"] = (
+                            result.diagnostics["rendered_crawl"].get("product_pages_failed", 0) + 1
+                        )
                         result.diagnostics["rendered_crawl"]["last_failure"] = str(rendered_exc)
                         raise
                 if len(final_url) > 2048:
                     result.warnings.append("Redirected URL exceeded length limit: " + url)
                     continue
                 record = extract_product(
-                    final_url, body, brand, expected_attributes=expected_attributes
+                    final_url, body, brand, expected_attributes=active_criteria
                 )
                 if record is None and _needs_js_fallback(body):
-                    result.diagnostics["rendered_crawl"]["product_pages_attempted"] += 1
+                    result.diagnostics["rendered_crawl"]["product_pages_attempted"] = (
+                        result.diagnostics["rendered_crawl"].get("product_pages_attempted", 0) + 1
+                    )
                     try:
                         final_url, body = fetcher.get_rendered(url)
-                        result.diagnostics["rendered_crawl"]["product_pages_fetched"] += 1
+                        result.diagnostics["rendered_crawl"]["product_pages_fetched"] = (
+                            result.diagnostics["rendered_crawl"].get("product_pages_fetched", 0) + 1
+                        )
                         if len(final_url) <= 2048:
                             record = extract_product(
-                                final_url, body, brand, expected_attributes=expected_attributes
+                                final_url, body, brand, expected_attributes=active_criteria
                             )
                     except FetchError as pw_exc:
-                        result.diagnostics["rendered_crawl"]["product_pages_failed"] += 1
+                        result.diagnostics["rendered_crawl"]["product_pages_failed"] = (
+                            result.diagnostics["rendered_crawl"].get("product_pages_failed", 0) + 1
+                        )
                         result.diagnostics["rendered_crawl"]["last_failure"] = str(pw_exc)
                         logger.warning("Playwright product fallback skipped for %s (%s)", url, pw_exc)
             except FetchError as exc:
                 result.warnings.append("Product page skipped ({}): {}".format(exc, url))
+                result.diagnostics["failed_fetches"].append({"url": url, "error": str(exc), "page_role": "official_product"})
+                result.auxiliary_records.append(
+                    _make_fetch_failed_record(url, active_criteria, "official_product", SourceType.OFFICIAL, str(exc))
+                )
                 continue
             except DeadlineExceeded:
                 raise
@@ -1359,13 +1749,69 @@ def collect_official_evidence(
                     })
                     local_gate_applied = True
                 else:
-                    crawled_contexts.append(_page_context(final_url, body, record))
+                    crawled_contexts.append(
+                        _page_context(
+                            final_url,
+                            body,
+                            record,
+                            expected_attributes=active_criteria,
+                            sells_in_inr=brand.sells_in_inr,
+                            page_role="official_product",
+                        )
+                    )
                     if not api_keys:
                         result.diagnostics["category_filter"]["status"] = "local_conservative_gate"
                         result.diagnostics["category_filter"]["verified"] = len(crawled_contexts)
                         local_gate_applied = True
                         if len(crawled_contexts) >= settings.max_products:
                             break
+
+        # Inspect official collection pages separately so collection messaging is evaluated too.
+        col_candidates: List[str] = []
+        if target_url and not brand.product_path.search(urlsplit(target_url).path):
+            col_candidates.append(target_url)
+        for cu in collection_urls or ():
+            if cu and cu not in col_candidates:
+                col_candidates.append(cu)
+        for col_url in col_candidates[:2]:
+            try:
+                fetcher.deadline.check()
+                c_final, c_body = fetcher.get(col_url)
+                result.auxiliary_records.append(
+                    _inspect_non_pdp_page(c_final, c_body, active_criteria, "official_collection", SourceType.OFFICIAL)
+                )
+            except FetchError as exc:
+                result.auxiliary_records.append(
+                    _make_fetch_failed_record(col_url, active_criteria, "official_collection", SourceType.OFFICIAL, str(exc))
+                )
+            except DeadlineExceeded:
+                raise
+            except Exception:
+                continue
+
+        # Inspect winner / cited competitor pages so diagnosis can compare evidence fairly.
+        clean_winner_urls = [
+            w for w in dict.fromkeys(winner_urls or ())
+            if isinstance(w, str) and w.startswith(("https://", "http://"))
+        ][:4]
+        if clean_winner_urls:
+            winner_hosts = {urlsplit(w).netloc.lower() for w in clean_winner_urls if urlsplit(w).netloc}
+            winner_fetcher = SafeFetcher(fetcher._client, settings, winner_hosts, fetcher.deadline)
+            for w_url in clean_winner_urls:
+                try:
+                    fetcher.deadline.check()
+                    w_final, w_body = winner_fetcher.get(w_url)
+                    result.auxiliary_records.append(
+                        _inspect_non_pdp_page(w_final, w_body, active_criteria, "winner_page", SourceType.MARKETPLACE)
+                    )
+                except FetchError as exc:
+                    result.auxiliary_records.append(
+                        _make_fetch_failed_record(w_url, active_criteria, "winner_page", SourceType.MARKETPLACE, str(exc))
+                    )
+                except DeadlineExceeded:
+                    raise
+                except Exception:
+                    continue
     except DeadlineExceeded:
         result.warnings.append("Time budget reached; evidence is incomplete.")
     except FetchError as exc:
@@ -1382,9 +1828,10 @@ def collect_official_evidence(
                         category,
                         key,
                         result.warnings,
-                        expected_attributes=expected_attributes or (),
+                        expected_attributes=active_criteria,
                         diagnostics=result.diagnostics,
                     ),
+                    cooldown_pool=cooldown_pool,
                 )
                 return result
             except DeadlineExceeded:

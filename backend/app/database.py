@@ -26,6 +26,18 @@ class Base(DeclarativeBase):
 
 
 def build_engine(settings: Settings) -> Engine:
+    url = settings.database_url
+    if url.startswith("sqlite"):
+        kwargs = {
+            "connect_args": {"check_same_thread": False},
+            "pool_pre_ping": True,
+        }
+        if ":memory:" in url or url.rstrip("/") in ("sqlite:", "sqlite://"):
+            from sqlalchemy.pool import StaticPool
+
+            kwargs["poolclass"] = StaticPool
+        return create_engine(url, **kwargs)
+
     server_options = " ".join(
         [
             "-c statement_timeout={}".format(settings.db_statement_timeout_ms),
@@ -35,7 +47,7 @@ def build_engine(settings: Settings) -> Engine:
         ]
     )
     return create_engine(
-        settings.database_url,
+        url,
         pool_size=settings.db_pool_size,
         max_overflow=settings.db_max_overflow,
         pool_timeout=settings.db_pool_timeout_s,

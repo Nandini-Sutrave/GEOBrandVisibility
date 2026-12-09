@@ -1,17 +1,53 @@
 @import 'tailwindcss';
 
-/* Light theme only, whatever the operating system prefers. */
+@custom-variant dark (&:where(.dark, .dark *));
+
 :root {
   color-scheme: light;
-  --font-sans: 'Plus Jakarta Sans', ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-sans: 'Inter', ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
   --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  --bg-main: #F4F6FB;
+  --bg-secondary: #EEF2F8;
+  --bg-card: #FFFFFF;
+  --bg-elevated: #FFFFFF;
+  --accent-primary: #7C3AED;
+  --accent-secondary: #6366F1;
+  --text-primary: #172033;
+  --text-secondary: #64748B;
+  --border-subtle: #E2E8F0;
+}
+
+:root.dark {
+  color-scheme: dark;
+  --bg-main: #0B1020;
+  --bg-secondary: #101827;
+  --bg-card: #151E30;
+  --bg-elevated: #1B263A;
+  --accent-primary: #8B5CF6;
+  --accent-secondary: #6366F1;
+  --text-primary: #F8FAFC;
+  --text-secondary: #94A3B8;
+  --border-subtle: #334155;
 }
 
 html {
   font-family: var(--font-sans);
   scroll-behavior: smooth;
-  background-color: #f8fafc;
-  color: #0f172a;
+  background-color: var(--bg-main);
+  color: var(--text-primary);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+.app-backdrop {
+  background-color: var(--bg-main);
+  background-image: radial-gradient(ellipse 70% 38% at 50% -10%, rgba(124, 58, 237, 0.07), transparent 70%);
+}
+
+html.dark .app-backdrop {
+  background-color: var(--bg-main);
+  background-image: radial-gradient(ellipse 70% 38% at 50% -10%, rgba(139, 92, 246, 0.14), transparent 70%);
 }
 
 code,
@@ -23,7 +59,7 @@ pre,
 @keyframes fadeInUp {
   from {
     opacity: 0;
-    transform: translateY(8px);
+    transform: translateY(6px);
   }
   to {
     opacity: 1;
@@ -32,7 +68,7 @@ pre,
 }
 
 .animate-fade-in-up {
-  animation: fadeInUp 0.28s cubic-bezier(0.16, 1, 0.3, 1) both;
+  animation: fadeInUp 0.24s cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -44,7 +80,11 @@ pre,
   }
 }
 
-/* Stripe Press–inspired executive PDF print styling */
+.print-only {
+  display: none;
+}
+
+/* Executive 7-page PDF print styling — always clean white paper with dark navy text */
 @media print {
   @page {
     margin: 14mm 14mm 16mm 14mm;
@@ -52,29 +92,54 @@ pre,
   }
 
   html,
-  body {
+  html.dark,
+  body,
+  .app-backdrop {
     background: #ffffff !important;
-    color: #0f172a !important;
-    font-size: 11pt;
+    background-image: none !important;
+    color: #172033 !important;
+    font-size: 10.5pt;
   }
 
   .print-hide {
     display: none !important;
   }
 
-  .print-show {
+  .print-only {
     display: block !important;
   }
 
-  .print-surface {
-    box-shadow: none !important;
-    border-color: #e2e8f0 !important;
-    background: #ffffff !important;
+  .print-page-break {
+    break-after: page;
+    page-break-after: always;
   }
 
   .print-break-avoid {
     break-inside: avoid;
     page-break-inside: avoid;
+  }
+
+  .print-only {
+    width: 100%;
+  }
+
+  .print-only p,
+  .print-only li,
+  .print-only td,
+  .print-only th,
+  .print-only dd {
+    overflow-wrap: anywhere;
+    word-break: normal;
+  }
+
+  .print-only th,
+  .print-only td {
+    vertical-align: top;
+  }
+
+  .print-only a {
+    color: #172033 !important;
+    text-decoration: none !important;
   }
 
   pre,

@@ -6,17 +6,67 @@ from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit
 from app.services.brands import normalize_target_url
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator
 
 from app.models import ActionType, InvestigationStatus, SourceType
 
 _BLOCKED_HOST_SUFFIXES = (".local", ".localhost", ".internal", ".arpa")
+class CustomQueryIn(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    query_text: str = Field(..., min_length=4, max_length=300)
+    intent_type: str = Field(default="discovery", max_length=64)
+    criteria: List[str] = Field(default_factory=list)
+    constraints: Dict[str, Any] = Field(default_factory=dict)
+    eligible_products: List[str] = Field(default_factory=list)
+    price_band: Optional[Dict[str, Any]] = None
+
+
+class QueryPreviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    brand_name: str = Field(..., min_length=1, max_length=80)
+    category: str = Field(..., min_length=2, max_length=60, pattern=r"^[A-Za-z0-9][A-Za-z0-9 '&+/-]*$")
+    target_url: Optional[str] = Field(default=None, max_length=2048)
+
+    @field_validator("category")
+    @classmethod
+    def normalise_category(cls, value: str) -> str:
+        return " ".join(value.lower().split())
+
+
+class QueryPreviewOut(BaseModel):
+    queries: List[Dict[str, Any]] = Field(default_factory=list)
+    intent_pillars: List[str] = Field(default_factory=list)
+    expected_attributes: List[str] = Field(default_factory=list)
+
+
+class ReplayRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    target_cause: Optional[str] = Field(default=None, max_length=64)
+
+
+class ReplayOut(BaseModel):
+    is_simulation: bool = True
+    label: str
+    fix_cause: str
+    before_causes: List[str] = Field(default_factory=list)
+    after_causes: List[str] = Field(default_factory=list)
+    resolved_causes: List[str] = Field(default_factory=list)
+    before_supported_queries: int
+    after_supported_queries: int
+    total_queries: int
+    projected_readiness_gain: int
+    query_comparisons: List[Dict[str, Any]] = Field(default_factory=list)
+
+
 class InvestigationCreate(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     brand_name: str = Field(..., min_length=1, max_length=80)
     category: str = Field(..., min_length=2, max_length=60, pattern=r"^[A-Za-z0-9][A-Za-z0-9 '&+/-]*$")
     target_url: Optional[str] = Field(default=None, max_length=2048)
+    custom_queries: Optional[List[CustomQueryIn]] = Field(default=None, max_length=20)
 
     @field_validator("category")
     @classmethod
@@ -74,10 +124,47 @@ class InvestigationCreated(InvestigationOut):
     dashboard_url: str
 
 
+class AuditStageOut(BaseModel):
+    stage_number: int
+    key: str
+    title: str
+    status: str  # pending | in_progress | completed | failed
+    message: str
+    counts: Dict[str, int] = Field(default_factory=dict)
+
+
+class InvestigationStatusOut(ORMModel):
+    id: uuid.UUID
+    brand_name: str
+    category: str
+    target_url: Optional[str] = None
+    status: InvestigationStatus
+    created_at: datetime
+    is_stale: bool
+    error_message: Optional[str] = None
+    stages: List[AuditStageOut] = Field(default_factory=list)
+
+
+class InvestigationSummaryOut(BaseModel):
+    id: uuid.UUID
+    brand: str
+    brand_name: str
+    category: str
+    target_url: Optional[str] = None
+    created_at: datetime
+    status: InvestigationStatus
+    pages_analyzed_count: int
+    readiness_score: Optional[float] = None
+
+
 class IntentOut(ORMModel):
     id: uuid.UUID
     query_text: str
     intent_type: str
+    criteria: List[str] = Field(default_factory=list)
+    constraints: Dict[str, Any] = Field(default_factory=dict)
+    eligible_products: List[str] = Field(default_factory=list)
+    price_band: Optional[Dict[str, Any]] = None
 
 
 class VisibilityOut(ORMModel):
@@ -91,6 +178,33 @@ class VisibilityOut(ORMModel):
     omission_reason: Optional[str] = None
     cited_urls: List[str] = Field(default_factory=list)
     confidence: float = 0.0
+    run_index: int = 1
+    evaluation_mode: str = "search_grounded"
+    raw_answer: str = ""
+    criteria: List[str] = Field(default_factory=list)
+    winners: List[Dict[str, Any]] = Field(default_factory=list)
+    quoted_sentences: List[str] = Field(default_factory=list)
+
+    @computed_field
+    @property
+    def search_grounded(self) -> bool:
+        mode = (self.evaluation_mode or "").strip().lower()
+        if mode in ("ai_recommendations", "search_grounded"):
+            return True
+        if mode in ("model_only", "ungrounded", "no_search", "without_search"):
+            return False
+        ev = (self.evaluator or "").strip().lower().replace("-", "_").replace(" ", "_")
+        if ev.startswith("model_only:") or any(
+            marker in ev for marker in ("simulated", "fallback", "ungrounded", "no_search", "without_search")
+        ):
+            return False
+        return ev.startswith(("ai_recommendations:", "grounded:", "search_grounded:", "gemini_"))
+
+    @computed_field
+    @property
+    def model_only(self) -> bool:
+        ev = (self.evaluator or "").strip().lower().replace("-", "_").replace(" ", "_")
+        return ev.startswith("model_only:")
 
 
 class VisibilitySummary(BaseModel):
@@ -102,6 +216,14 @@ class VisibilitySummary(BaseModel):
     grounded_queries: int = 0
     model_only_queries: int = 0
     mean_confidence: float = 0.0
+    search_grounded: bool = False
+    model_only: bool = False
+    visibility_mode: str = "unmeasured"  # ai_recommendations | model_preview | unmeasured
+    disclaimer: str = "No Gemini recommendation evaluations were available for this run."
+    search_mention_rate: Optional[float] = None
+    model_only_mention_rate: Optional[float] = None
+    search_run_count: int = 0
+    model_only_run_count: int = 0
 
 
 class VisibilityBlock(BaseModel):
@@ -141,6 +263,36 @@ class EvidenceOut(ORMModel):
     schema_audit_labels: Dict[str, str] = Field(default_factory=dict)
     evidence_method: str = "jsonld"
     confidence: float = 0.0
+    visible_text: str = ""
+    hidden_text: str = ""
+    structured_data: Dict[str, Any] = Field(default_factory=dict)
+    criteria_results: List[Dict[str, Any]] = Field(default_factory=list)
+    fetch_status: str = "clear"
+
+    @computed_field
+    @property
+    def store_link(self) -> str:
+        return self.source_url
+
+    @computed_field
+    @property
+    def missing_attributes(self) -> List[str]:
+        return list(self.structured_gaps or [])
+
+    @computed_field
+    @property
+    def extracted_attributes(self) -> List[str]:
+        found: List[str] = []
+        if self.price is not None:
+            found.append("price")
+        if self.material:
+            found.append("material")
+        if self.cushioning_spec:
+            found.append("cushioning_spec")
+        for key, value in (self.extracted_specs or {}).items():
+            if value is not None and str(value).strip() and key not in found:
+                found.append(key)
+        return found
 
 
 class ActionOut(ORMModel):
@@ -154,6 +306,28 @@ class ActionOut(ORMModel):
     impact_score: float = 0.0
     effort: str = "medium"
     validation_step: str = "Re-run the audit and confirm the issue is resolved."
+    confidence: float = 0.7
+    root_cause: str = "unexplained"
+    affected_product_ids: List[str] = Field(default_factory=list)
+    affected_query_ids: List[str] = Field(default_factory=list)
+    evidence_ids: List[str] = Field(default_factory=list)
+    trade_off: str = ""
+    follow_up_measure: str = ""
+
+    @computed_field
+    @property
+    def true_geo_breaking_point(self) -> bool:
+        return "True GEO / Schema Breaking Point" in (self.competitor_gap_summary or "")
+
+    @computed_field
+    @property
+    def gap_classification(self) -> Optional[str]:
+        summary = self.competitor_gap_summary or ""
+        if "True GEO / Schema Breaking Point" in summary:
+            return "True GEO / Schema Breaking Point"
+        if "Assortment / Price-Tier Mismatch" in summary:
+            return "Assortment / Price-Tier Mismatch"
+        return None
 
 
 DiagnosticActionOut = ActionOut
@@ -162,6 +336,7 @@ DiagnosticActionOut = ActionOut
 class DashboardOut(BaseModel):
     investigation: InvestigationOut
     is_stale: bool  # still "pending"/"running" long after the time budget
+    stages: List[AuditStageOut] = Field(default_factory=list)
     agent_1_intents: List[IntentOut]
     agent_2_visibility: VisibilityBlock
     agent_3_evidence: List[EvidenceOut]

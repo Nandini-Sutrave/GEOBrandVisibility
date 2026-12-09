@@ -56,7 +56,10 @@ def test_reused_intents_still_run_live_visibility_for_all_queries(make_client, m
         intent_pillars=pillars,
         expected_attributes=["material", "cushioning"],
     )
-    monkeypatch.setattr("app.services.pipeline.discover_intent_profile", lambda category: profile)
+    monkeypatch.setattr(
+        "app.services.pipeline.discover_intent_profile",
+        lambda category, brand_name=None, catalog_context=None: profile,
+    )
     monkeypatch.setattr("app.services.pipeline.collect_official_evidence", lambda *args, **kwargs: EvidenceResult())
     batch_sizes = []
 
@@ -80,6 +83,40 @@ def test_reused_intents_still_run_live_visibility_for_all_queries(make_client, m
     assert data["investigation"]["intent_profile_reused"] is True
     assert data["agent_2_visibility"]["summary"]["total_queries"] == 15
     assert data["agent_2_visibility"]["summary"]["simulated"] is False
+
+
+def test_gemini_service_unavailable_keeps_partial_visibility_results(make_client, monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    profile = IntentProfile(
+        queries=[
+            Intent("running shoes query {}".format(i), "performance")
+            for i in range(15)
+        ],
+        intent_pillars=["performance"],
+        expected_attributes=["material"],
+    )
+    monkeypatch.setattr(
+        "app.services.pipeline.discover_intent_profile",
+        lambda category, brand_name=None, catalog_context=None: profile,
+    )
+    monkeypatch.setattr(
+        "app.services.pipeline.collect_official_evidence",
+        lambda *args, **kwargs: EvidenceResult(),
+    )
+
+    def evaluate_batch(self, brand, queries, deadline):
+        self._has_incomplete_results = True
+        return [
+            (query, Evaluation("Grounded result", False, None, evaluator="grounded:test"))
+            for query in queries
+        ]
+
+    monkeypatch.setattr(LiveGeminiEvaluator, "evaluate_batch", evaluate_batch)
+    response = make_client().post("/api/investigations", json=BODY)
+
+    assert response.status_code == 201, response.text
+    assert response.json()["status"] == "partial"
+    assert "visibility evaluation was incomplete" in response.json()["warnings"][0]
 
 
 def test_site_outage_gives_partial_result(make_client):
@@ -258,6 +295,88 @@ def test_target_url_allows_custom_storefront_audit(make_client):
     data = dashboard(client, body["id"])
     assert data["investigation"]["target_url"] == "https://in.puma.com/shop"
     assert [e["product_name"] for e in data["agent_3_evidence"]] == ["Velocity Nitro"]
+
+
+def test_list_status_visibility_mode_and_additive_evidence_fields(make_client, db):
+    client = make_client()
+    assert client.get("/api/investigations").json() == []
+
+    created = client.post("/api/investigations", json=BODY)
+    assert created.status_code == 201, created.text
+    inv_id = created.json()["id"]
+
+    # 1. GET /api/investigations/{id}/status returns all 5 stages
+    status_resp = client.get("/api/investigations/{}/status".format(inv_id))
+    assert status_resp.status_code == 200, status_resp.text
+    status_body = status_resp.json()
+    assert [s["key"] for s in status_body["stages"]] == [
+        "website_discovery",
+        "product_extraction",
+        "structured_data_inspection",
+        "ai_visibility_evaluation",
+        "report_generation",
+    ]
+    assert status_body["stages"][1]["counts"]["products_extracted"] == 2
+    assert client.get("/api/investigations/{}/status".format(uuid.uuid4())).status_code == 404
+
+    # 2. Dashboard preserves backward-compatible fields + adds stages, visibility_mode & gap fields
+    dash = dashboard(client, inv_id)
+    assert len(dash["stages"]) == 5
+    vis_sum = dash["agent_2_visibility"]["summary"]
+    assert vis_sum["visibility_mode"] == "unmeasured"
+    assert vis_sum["search_grounded"] is False
+    assert vis_sum["model_only"] is False
+    assert "Excluded" in vis_sum["disclaimer"] or "excluded" in vis_sum["disclaimer"]
+
+    runner_a = next(e for e in dash["agent_3_evidence"] if e["product_name"] == "Runner A")
+    assert runner_a["store_link"] == runner_a["source_url"]
+    assert runner_a["missing_attributes"] == runner_a["structured_gaps"]
+    assert "price" in runner_a["extracted_attributes"]
+    assert "material" in runner_a["extracted_attributes"]
+
+    # 3. GET /api/investigations returns sorted list with readiness_score
+    history = client.get("/api/investigations").json()
+    assert len(history) == 1
+    assert history[0]["id"] == inv_id
+    assert history[0]["brand"] == "Campus"
+    assert history[0]["pages_analyzed_count"] == 2
+    assert isinstance(history[0]["readiness_score"], float)
+
+    # 4. Model-preview only dashboard sets visibility_mode="model_preview"
+    inv_preview = Investigation(
+        brand_name="Campus",
+        category="Running Shoes",
+        status=InvestigationStatus.PARTIAL,
+    )
+    db.add(inv_preview)
+    db.flush()
+    q = IntentQuery(
+        investigation_id=inv_preview.id,
+        query_text="best budget running shoes",
+        intent_type="price",
+    )
+    db.add(q)
+    db.flush()
+    db.add(
+        AIVisibilityRecord(
+            investigation_id=inv_preview.id,
+            query_id=q.id,
+            llm_output_snippet="Campus is a budget choice.",
+            brand_mentioned=True,
+            evaluator="model_only:gemini-3.5-flash-lite",
+            confidence=0.6,
+        )
+    )
+    db.commit()
+
+    preview_dash = dashboard(client, inv_preview.id)
+    p_sum = preview_dash["agent_2_visibility"]["summary"]
+    assert p_sum["visibility_mode"] == "model_preview"
+    assert p_sum["search_grounded"] is False
+    assert p_sum["model_only"] is True
+    assert p_sum["disclaimer"] == "These are model recommendations, not observed search-grounded results."
+    assert preview_dash["agent_2_visibility"]["records"][0]["model_only"] is True
+    assert preview_dash["agent_2_visibility"]["records"][0]["search_grounded"] is False
 
 
 def test_capacity_limit(make_client, monkeypatch):

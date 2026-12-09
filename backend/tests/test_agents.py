@@ -1,5 +1,6 @@
 import json
 import uuid
+from datetime import date
 from decimal import Decimal
 
 import httpx
@@ -109,6 +110,15 @@ def test_investigation_create_normalises_target_url():
     assert cleaned.target_url == "https://in.puma.com/shop?size=9"
 
 
+def test_audit_workload_timeouts_have_safe_upper_bounds():
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, pipeline_timeout_s=241)
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, max_products=13)
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, http_read_timeout_s=16)
+
+
 def test_evidence_gemini_category_filter_and_dual_layer_extraction(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     from app.agents import evidence as ev_mod
@@ -156,7 +166,10 @@ def test_evidence_gemini_category_filter_and_dual_layer_extraction(monkeypatch):
 
     f = SafeFetcher(httpx.Client(transport=httpx.MockTransport(handler)), Settings(), ["ok.example"], Deadline(10))
     brand = resolve_brand("Ok", "https://ok.example")
-    res = collect_official_evidence(f, brand, "running shoes", Settings(), target_url="https://ok.example")
+    res = collect_official_evidence(
+        f, brand, "running shoes", Settings(), target_url="https://ok.example",
+        criteria=["material", "cushioning_spec"],
+    )
 
     assert len(seen_candidates) == 3
     assert len(res.records) == 1
@@ -171,9 +184,11 @@ def test_evidence_gemini_category_filter_and_dual_layer_extraction(monkeypatch):
 
 def test_dynamic_intent_and_attribute_discovery_for_any_category(monkeypatch):
     from app.agents import intent as intent_mod
+    prompts = []
 
     class FakeModels:
         def generate_content(self, model, contents, config):
+            prompts.append(contents)
             queries = [
                 {"query_text": f"query {pillar} {i}", "intent_type": pillar}
                 for pillar in ["performance", "battery_life", "display_quality", "price_value", "comparison"]
@@ -200,7 +215,11 @@ def test_dynamic_intent_and_attribute_discovery_for_any_category(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     monkeypatch.setattr(intent_mod.genai, "Client", FakeClient)
 
-    profile = discover_intent_profile("gaming laptops")
+    profile = discover_intent_profile(
+        "gaming laptops",
+        brand_name="Acme",
+        catalog_context={"known_specs": ["battery life", "screen size"]},
+    )
     assert len(profile.intent_pillars) == 5
     assert profile.expected_attributes == ["processor", "ram", "battery_life", "display_size"]
     assert len(profile.queries) == 15
@@ -209,47 +228,12 @@ def test_dynamic_intent_and_attribute_discovery_for_any_category(monkeypatch):
         for pillar in profile.intent_pillars
     )
     assert all(q.intent_type in profile.intent_pillars for q in profile.queries)
+    assert "Acme" in prompts[0]
+    assert "battery life" in prompts[0]
+    assert all("acme" not in q.query_text.lower() for q in profile.queries)
 
 
-def test_evidence_search_grounding_fallback_when_robots_blocked(monkeypatch):
-    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
-    from app.agents import evidence as ev_mod
-
-    seen_queries = []
-
-    class FakeModels:
-        def generate_content(self, model, contents, config):
-            seen_queries.append(contents)
-            chunk = type(
-                "Chunk",
-                (),
-                {"web": type("Web", (), {"uri": "https://sony.example/products/wh-1000xm5?utm_source=google"})()},
-            )()
-            cand = type(
-                "Candidate",
-                (),
-                {"grounding_metadata": type("Meta", (), {"grounding_chunks": [chunk]})()},
-            )()
-            return type(
-                "Response",
-                (),
-                {
-                        "text": "Found https://sony.example/products/wf-1000xm5?srsltid=123",
-                    "candidates": [cand],
-                },
-            )()
-
-    class FakeClient:
-        def __init__(self, api_key):
-            self.models = FakeModels()
-
-    monkeypatch.setattr(ev_mod.genai, "Client", FakeClient)
-    monkeypatch.setattr(
-        ev_mod,
-        "_select_category_urls_with_gemini",
-        lambda candidates, category, limit, key: candidates[:limit],
-    )
-
+def test_evidence_robots_blocked_stops_cleanly_without_search_grounding(monkeypatch):
     def blocked_handler(request):
         return httpx.Response(403)
 
@@ -262,17 +246,17 @@ def test_evidence_search_grounding_fallback_when_robots_blocked(monkeypatch):
     )
     brand = resolve_brand("Sony", "https://sony.example")
     warnings = []
-    urls = discover_product_urls(fetcher, brand, "wireless headphones", settings, warnings)
+    diagnostics = {}
+    urls = discover_product_urls(
+        fetcher, brand, "wireless headphones", settings, warnings, diagnostics=diagnostics
+    )
 
-    assert any('site:sony.example "wireless headphones"' in q for q in seen_queries)
-    assert any("site:sony.example wireless headphones price" in q for q in seen_queries)
-    assert urls == [
-        "https://sony.example/products/wf-1000xm5",
-        "https://sony.example/products/wh-1000xm5",
-    ]
+    assert urls == []
+    assert any("robots.txt unavailable" in w for w in warnings)
+    assert diagnostics["search_grounding"]["status"] == "disabled"
 
 
-def test_discover_grounding_resolves_vertex_redirect_and_strips_tracking(monkeypatch):
+def test_grounding_helper_resolves_vertex_redirect_and_strips_tracking(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     from app.agents import evidence as ev_mod
 
@@ -360,7 +344,7 @@ def test_discover_grounding_resolves_vertex_redirect_and_strips_tracking(monkeyp
         Deadline(10),
     )
 
-    urls = discover_product_urls(fetcher, brand, "running shoes", settings, [])
+    urls = ev_mod._discover_via_search_grounding("bata.com", "running shoes", fetcher, "test-key", limit=10)
     assert urls == [
         "https://www.bata.com/in/power-runner-500_01.html",
         "https://www.bata.com/in/floatz-clog-500_02.html",
@@ -372,13 +356,12 @@ def test_normalize_target_url_strips_all_supported_tracking_params():
     assert normalize_target_url(url) == "https://shop.example/shoes?color=blue"
 
 
-def test_grounded_collection_expands_to_category_filtered_pdp(monkeypatch):
+def test_collection_expands_to_category_filtered_pdp(monkeypatch):
     from app.agents import evidence as ev_mod
 
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     collection = "https://in.puma.com/c/running-shoes"
     pdp = "https://in.puma.com/in/en/pd/velocity-nitro-running-shoes/377748"
-    monkeypatch.setattr(ev_mod, "_discover_via_search_grounding", lambda *args, **kwargs: [collection])
     filtered = []
     def select(urls, category, limit, api_key):
         filtered.append((list(urls), category))
@@ -387,7 +370,7 @@ def test_grounded_collection_expands_to_category_filtered_pdp(monkeypatch):
 
     def handler(request):
         if request.url.path == "/robots.txt":
-            return httpx.Response(403)
+            return httpx.Response(200, text="User-agent: *\nAllow: /")
         if request.url.path == "/c/running-shoes":
             return httpx.Response(200, text=f'<html><a href="{pdp}">Velocity Nitro</a></html>')
         return httpx.Response(404)
@@ -395,21 +378,16 @@ def test_grounded_collection_expands_to_category_filtered_pdp(monkeypatch):
     settings = Settings()
     brand = resolve_brand("Puma", "https://in.puma.com")
     fetcher = SafeFetcher(httpx.Client(transport=httpx.MockTransport(handler)), settings, brand.allowed_hosts, Deadline(10))
-    urls = discover_product_urls(fetcher, brand, "running shoes", settings, [])
+    urls = discover_product_urls(fetcher, brand, "running shoes", settings, [], target_url=collection)
     assert urls == [pdp]
     assert filtered and pdp in filtered[-1][0]
 
 
-def test_collect_uses_playwright_fallback_after_403_waf_robots_and_pdp(monkeypatch):
+def test_collect_uses_playwright_fallback_after_403_waf_on_pdp(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     from app.agents import evidence as ev_mod
 
     pdp_url = "https://www.bata.com/in/power-runner-500_01.html"
-    monkeypatch.setattr(
-        ev_mod,
-        "_discover_via_search_grounding",
-        lambda domain, cat, f, k, limit=10: [pdp_url],
-    )
     monkeypatch.setattr(
         ev_mod,
         "_select_category_urls_with_gemini",
@@ -422,6 +400,8 @@ def test_collect_uses_playwright_fallback_after_403_waf_robots_and_pdp(monkeypat
     )
 
     def waf_403(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/robots.txt":
+            return httpx.Response(200, text="User-agent: *\nAllow: /")
         return httpx.Response(403)
 
     settings = Settings()
@@ -439,7 +419,7 @@ def test_collect_uses_playwright_fallback_after_403_waf_robots_and_pdp(monkeypat
     )
     monkeypatch.setattr(fetcher, "get_rendered", lambda u: (u, rendered_html))
 
-    res = collect_official_evidence(fetcher, brand, "running shoes", settings)
+    res = collect_official_evidence(fetcher, brand, "running shoes", settings, extra_urls=[pdp_url])
     assert [r.product_name for r in res.records] == ["Bata Power Runner"]
     assert res.records[0].price == Decimal("1999.00")
 
@@ -563,6 +543,37 @@ def test_evidence_gemini_assessment_prompt_gates_by_category(monkeypatch):
     assert "battery_life" in prompt
 
 
+def test_category_evidence_matching_normalizes_punctuation_and_case(monkeypatch):
+    from app.agents import evidence as ev_mod
+
+    record = ev_mod.ProductEvidence(
+        source_url="https://shop.example/products/trail-shoe",
+        product_name="Trail Shoe", price=None, material=None, cushioning_spec=None,
+        freshness_date=date.today(), structured_gaps=[],
+    )
+
+    class FakeModels:
+        def generate_content(self, model, contents, config):
+            return type("Response", (), {"text": json.dumps({"products": [{
+                "index": 0, "is_valid_category": True,
+                "category_evidence": "RUNNING-SHOES, breathable mesh!", "specs": [],
+            }]})})()
+
+    class FakeClient:
+        def __init__(self, api_key):
+            self.models = FakeModels()
+
+    monkeypatch.setattr(ev_mod.genai, "Client", FakeClient)
+    diagnostics = {}
+    kept = ev_mod._enrich_and_filter_with_gemini(
+        [{"url": record.source_url, "title": "Trail Shoe", "jsonld": "",
+          "visible_text": "Running shoes: breathable mesh.", "visible_specs": {}, "record": record}],
+        "running shoes", "offline-test-key", [], diagnostics=diagnostics,
+    )
+    assert [item.product_name for item in kept] == ["Trail Shoe"]
+    assert diagnostics["category_filter"]["verified"] == 1
+
+
 def test_evidence_rejects_off_category_item_via_gemini_gate(monkeypatch):
     from app.agents import evidence as ev_mod
 
@@ -571,7 +582,7 @@ def test_evidence_rejects_off_category_item_via_gemini_gate(monkeypatch):
       <url><loc>https://in.puma.com/in/en/pd/velocity-nitro-sports-shoes/377748</loc></url>
     </urlset>"""
     cap_html = '<html><head><script type="application/ld+json">{"@type":"Product","name":"PUMA Running Cap","offers":{"price":"999","priceCurrency":"INR"}}</script></head></html>'
-    shoe_html = '<html><head><script type="application/ld+json">{"@type":"Product","name":"PUMA Velocity Sports Shoes","offers":{"price":"8999","priceCurrency":"INR"}}</script></head></html>'
+    shoe_html = '<html><head><script type="application/ld+json">{"@type":"Product","name":"PUMA Velocity Sports Shoes","offers":{"price":"8999","priceCurrency":"INR"}}</script></head><body><h1>PUMA Velocity Sports Shoes</h1><p>Material: Mesh. NITRO foam midsole.</p></body></html>'
 
     def handler(request):
         pages = {
@@ -620,7 +631,10 @@ def test_evidence_rejects_off_category_item_via_gemini_gate(monkeypatch):
 
     monkeypatch.setattr(ev_mod.genai, "Client", FakeClient)
     f1 = SafeFetcher(client, settings, brand.allowed_hosts, Deadline(10))
-    res1 = collect_official_evidence(f1, brand, "sports shoes", settings, target_url="https://in.puma.com/shop")
+    res1 = collect_official_evidence(
+        f1, brand, "sports shoes", settings, target_url="https://in.puma.com/shop",
+        criteria=["material", "cushioning_spec"],
+    )
     assert [r.product_name for r in res1.records] == ["PUMA Velocity Sports Shoes"]
     assert res1.records[0].material == "Mesh"
     assert res1.records[0].cushioning_spec == "NITRO foam"
@@ -641,40 +655,57 @@ def test_local_category_gate_excludes_unverified_products():
         "running shoes", "CRISTY Black Women's Casual Shoes",
         "https://www.campusshoes.com/products/cristy-black-womens-casual-shoes",
     )
+    # Broad umbrella categories match valid product subcategories
+    assert _locally_matches_category(
+        "footwear", "Campus City-Ride Running Shoes",
+        "https://www.campusshoes.com/products/city-ride-running-shoes",
+    )
+    assert _locally_matches_category(
+        "footwear", "Campus OG-01 Men's Sneakers",
+        "https://www.campusshoes.com/products/og-01-mens-sneakers",
+    )
+    assert _locally_matches_category(
+        "electronics", "boAt Airdopes 141 Wireless Earbuds",
+        "https://www.boat-lifestyle.com/products/airdopes-141",
+    )
+    assert not _locally_matches_category(
+        "electronics", "Campus City-Ride Running Shoes",
+        "https://www.campusshoes.com/products/city-ride-running-shoes",
+    )
 
 
-def test_discover_falls_through_to_search_grounding_and_sets_audit_labels(monkeypatch):
+def test_discover_expands_shop_links_and_sets_audit_labels(monkeypatch):
     from app.agents import evidence as ev_mod
 
     sitemap = """<?xml version="1.0"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
       <url><loc>https://in.puma.com/in/en/pd/puma-running-cap/023148</loc></url>
     </urlset>"""
+    shop_html = (
+        '<html><body><a href="https://in.puma.com/in/en/pd/velocity-nitro-sports-shoes/377748">'
+        "PUMA Velocity Sports Shoes</a></body></html>"
+    )
     shoe_html = (
         '<html><head><script type="application/ld+json">'
         '{"@type":"Product","name":"PUMA Velocity Sports Shoes","offers":{"price":"8999","priceCurrency":"INR"}}'
-        '</script><meta name="description" content="Engineered mesh upper."></head></html>'
+        '</script></head><body><h1>PUMA Velocity Sports Shoes</h1><p>Material: Engineered mesh.</p></body></html>'
     )
 
     def handler(request):
         pages = {
             "/robots.txt": "User-agent: *\nSitemap: https://in.puma.com/sitemap.xml",
+            "/shop": shop_html,
             "/sitemap.xml": sitemap,
             "/in/en/pd/velocity-nitro-sports-shoes/377748": shoe_html,
         }
         return httpx.Response(200, text=pages[request.url.path]) if request.url.path in pages else httpx.Response(404)
 
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
-    select_calls = {"count": 0}
-
-    def select_expanded(candidates, category, limit, api_key):
-        select_calls["count"] += 1
-        return [] if select_calls["count"] == 1 else candidates[:limit]
-
-    monkeypatch.setattr(ev_mod, "_select_category_urls_with_gemini", select_expanded)
     monkeypatch.setattr(
         ev_mod,
-        "_discover_via_search_grounding",
-        lambda domain, cat, f, k, limit=10: ["https://in.puma.com/in/en/pd/velocity-nitro-sports-shoes/377748"],
+        "_select_category_urls_with_gemini",
+        lambda candidates, category, limit, api_key: [
+            u for u in candidates if "velocity-nitro-sports-shoes" in u
+        ][:limit],
     )
 
     class FakeModels:
@@ -707,7 +738,10 @@ def test_discover_falls_through_to_search_grounding_and_sets_audit_labels(monkey
     brand = resolve_brand("Puma", "https://in.puma.com/shop")
     fetcher = SafeFetcher(httpx.Client(transport=httpx.MockTransport(handler)), settings, brand.allowed_hosts, Deadline(10))
 
-    res = collect_official_evidence(fetcher, brand, "sports shoes", settings, target_url="https://in.puma.com/shop")
+    res = collect_official_evidence(
+        fetcher, brand, "sports shoes", settings, target_url="https://in.puma.com/shop",
+        criteria=["material", "cushioning_spec"],
+    )
     assert [r.product_name for r in res.records] == ["PUMA Velocity Sports Shoes"]
     assert res.records[0].schema_audit_labels["material"] == (
         "Material: Present in text, missing from JSON-LD schema"
@@ -724,9 +758,12 @@ def test_live_gemini_evaluator_retries_and_spaces_five_query_batches(monkeypatch
     attempts = {"count": 0}
 
     class FakeModels:
+        def __init__(self, api_key):
+            self.api_key = api_key
+
         def generate_content(self, model, contents, config):
             attempts["count"] += 1
-            if attempts["count"] == 1:
+            if self.api_key == "key-1":
                 raise RuntimeError("429 RESOURCE_EXHAUSTED: free tier quota exceeded")
             if attempts["count"] == 2:
                 raise RuntimeError("503 UNAVAILABLE: service overloaded")
@@ -752,11 +789,13 @@ def test_live_gemini_evaluator_retries_and_spaces_five_query_batches(monkeypatch
 
     class FakeClient:
         def __init__(self, api_key):
-            self.models = FakeModels()
+            self.models = FakeModels(api_key)
 
     monkeypatch.setattr(visibility_mod.genai, "Client", FakeClient)
-    evaluator = LiveGeminiEvaluator(api_key="test-key", category="running shoes")
-    assert evaluator._max_workers == 2
+    evaluator = LiveGeminiEvaluator(
+        api_keys=["key-1", "key-2"], category="running shoes", runs_per_mode=1, max_workers=1
+    )
+    assert LiveGeminiEvaluator(api_key="test-key")._max_workers == 4
 
     queries_6 = [
         IntentQuery(id=uuid.uuid4(), query_text=f"q-{i}", intent_type="discovery")
@@ -765,7 +804,89 @@ def test_live_gemini_evaluator_retries_and_spaces_five_query_batches(monkeypatch
     results = evaluator.evaluate_batch("Campus", queries_6, Deadline(10))
     assert len(results) == 6
     assert attempts["count"] == 4
-    assert sleep_calls == [1.0, 1.5]
+    assert sleep_calls == [1.0]
+
+
+def test_gemini_response_text_ignores_non_text_parts(monkeypatch):
+    from app.agents import visibility as visibility_mod
+
+    expected = {"results": []}
+
+    class FakeModels:
+        def generate_content(self, model, contents, config):
+            part = type("TextPart", (), {"text": json.dumps(expected)})()
+            signature = type("SignaturePart", (), {"thought_signature": "opaque"})()
+            content = type("Content", (), {"parts": [part, signature]})()
+            candidate = type("Candidate", (), {"content": content})()
+
+            class Response:
+                candidates = [candidate]
+
+                @property
+                def text(self):
+                    pytest.fail("response.text should not read non-text parts")
+
+            return Response()
+
+    class FakeClient:
+        def __init__(self, api_key):
+            self.models = FakeModels()
+
+    monkeypatch.setattr(visibility_mod.genai, "Client", FakeClient)
+    evaluator = LiveGeminiEvaluator(api_key="test-key")
+
+    payload, cited_urls = evaluator._generate_grounded_json(
+        "prompt", visibility_mod._BatchVisibilityResponse, use_search=False
+    )
+
+    assert payload == expected
+    assert cited_urls == []
+
+
+def test_live_gemini_evaluator_stops_retries_after_service_unavailable(monkeypatch):
+    from app.agents import visibility as visibility_mod
+
+    attempts = {"count": 0}
+    monkeypatch.setattr(visibility_mod.time, "sleep", lambda _: None)
+
+    class FakeModels:
+        def generate_content(self, model, contents, config):
+            attempts["count"] += 1
+            if attempts["count"] > 1:
+                raise RuntimeError("503 UNAVAILABLE: service overloaded")
+            return type(
+                "Response",
+                (),
+                {
+                    "text": json.dumps(
+                        {
+                            "results": [
+                                {
+                                    "index": 0,
+                                    "recommended_brands": ["Campus"],
+                                    "recommendation_snippet": "Campus is recommended.",
+                                    "attribute_drivers": "Comfort.",
+                                }
+                            ]
+                        }
+                    )
+                },
+            )()
+
+    class FakeClient:
+        def __init__(self, api_key):
+            self.models = FakeModels()
+
+    monkeypatch.setattr(visibility_mod.genai, "Client", FakeClient)
+    evaluator = LiveGeminiEvaluator(api_key="test-key", runs_per_mode=2, max_workers=1)
+    query = IntentQuery(id=uuid.uuid4(), query_text="running shoes", intent_type="comfort")
+
+    results = evaluator.evaluate_batch("Campus", [query], Deadline(10))
+
+    assert len(results) == 1
+    assert results[0][1].evaluator.startswith("ai_recommendations:")
+    assert evaluator.has_incomplete_results is True
+    assert attempts["count"] == 4
 
 
 def test_diagnostics_tailors_recommendations_per_product_without_aggregation():
@@ -807,8 +928,8 @@ def test_diagnostics_tailors_recommendations_per_product_without_aggregation():
 
 
 def test_live_gemini_evaluator_stratified_without_fabricating_visibility(monkeypatch):
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-    fallback_eval = LiveGeminiEvaluator()
+    monkeypatch.setattr("app.agents.visibility.configured_gemini_api_keys", lambda *a, **kw: [])
+    fallback_eval = LiveGeminiEvaluator(api_keys=[])
     assert fallback_eval.name == "unavailable"
     assert fallback_eval.evaluate("Campus", "running shoes") is None
 
@@ -892,10 +1013,7 @@ def test_live_gemini_evaluator_uses_google_search_and_batches_all_15_queries(mon
     payload = evaluator._call_gemini("best wireless headphones in India")
     assert payload["recommended_brands"] == ["Campus"]
     assert payload["_cited_urls"] == ["https://www.amazon.in/dp/B09XS7JWHH"]
-    assert any(
-        cfg.tools and getattr(cfg.tools[0], "google_search", None) is not None
-        for cfg in captured_configs
-    )
+    assert all(not cfg.tools for cfg in captured_configs)
 
     queries_15 = [
         IntentQuery(id=uuid.uuid4(), query_text=f"q-{pillar}-{i}", intent_type=pillar)
@@ -903,13 +1021,15 @@ def test_live_gemini_evaluator_uses_google_search_and_batches_all_15_queries(mon
         for i in range(3)
     ]
     results = evaluator.evaluate_batch("SoundCore", queries_15, Deadline(10))
-    assert len(results) == 15
+    # 15 queries x 3 ai_recommendations runs = 45 observations (3 chunks of 5 x 3 runs = 9 batch prompts).
+    assert len(results) == 45
     batch_prompts = captured_contents[1:]
-    assert len(batch_prompts) == 3
+    assert len(batch_prompts) == 9
     assert all(
         len(prompt.split("Queries:\n", 1)[1].splitlines()) == 5
         for prompt in batch_prompts
     )
+    assert all(ev.evaluation_mode == "ai_recommendations" for _, ev in results)
     assert all(ev.cited_urls == ["https://www.amazon.in/dp/B09XS7JWHH"] for _, ev in results)
 
 
@@ -924,16 +1044,19 @@ def test_gemini_model_default_and_environment_override(monkeypatch):
     assert evaluator.model_name == "gemini-test-override"
 
 
-def test_grounding_quota_429_retries_same_batch_without_search(monkeypatch):
+def test_key_429_cooldown_fails_over_without_grounding_tools(monkeypatch):
     from app.agents import visibility as visibility_mod
 
     requests = []
 
     class FakeModels:
+        def __init__(self, api_key):
+            self.api_key = api_key
+
         def generate_content(self, model, contents, config):
-            requests.append((model, contents, config))
-            if config.tools:
-                raise RuntimeError("429 RESOURCE_EXHAUSTED: Google Search grounding quota is unavailable")
+            requests.append((self.api_key, model, contents, config))
+            if self.api_key == "quota-key":
+                raise RuntimeError("429 RESOURCE_EXHAUSTED: free tier quota exhausted")
             return type(
                 "Response",
                 (),
@@ -956,11 +1079,13 @@ def test_grounding_quota_429_retries_same_batch_without_search(monkeypatch):
 
     class FakeClient:
         def __init__(self, api_key):
-            self.models = FakeModels()
+            self.models = FakeModels(api_key)
 
     monkeypatch.setenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
     monkeypatch.setattr(visibility_mod.genai, "Client", FakeClient)
-    evaluator = LiveGeminiEvaluator(api_key="test-key", category="running shoes")
+    evaluator = LiveGeminiEvaluator(
+        api_keys=["quota-key", "healthy-key"], category="running shoes", runs_per_mode=2
+    )
     queries = [
         IntentQuery(id=uuid.uuid4(), query_text=f"running shoes query {i}", intent_type="comfort")
         for i in range(5)
@@ -968,14 +1093,12 @@ def test_grounding_quota_429_retries_same_batch_without_search(monkeypatch):
 
     results = evaluator.evaluate_batch("Campus", queries, Deadline(10))
 
-    assert len(requests) == 2
-    assert requests[0][0] == requests[1][0] == "gemini-3.5-flash-lite"
-    assert requests[0][2].tools and not requests[1][2].tools
-    assert all(query.query_text in requests[0][1] and query.query_text in requests[1][1] for query in queries)
-    assert "without live search" in requests[1][1]
-    assert len(results) == 5
-    assert all(result.evaluator.startswith("model_only:") for _, result in results)
-    assert all(not result.cited_urls for _, result in results)
+    assert len(requests) == 3
+    assert [r[0] for r in requests] == ["quota-key", "healthy-key", "healthy-key"]
+    assert all(not r[3].tools for r in requests)
+    assert len(results) == 10
+    assert all(result.evaluator.startswith("ai_recommendations:") for _, result in results)
+    assert all(result.evaluation_mode == "ai_recommendations" for _, result in results)
 
 
 def test_rotates_gemini_keys_before_using_model_only_fallback(monkeypatch):
@@ -1022,8 +1145,8 @@ def test_rotates_gemini_keys_before_using_model_only_fallback(monkeypatch):
 
     by_index, _ = evaluator._call_gemini_batch(queries, Deadline(10))
 
-    assert calls == [("quota-key", True), ("backup-key", True)]
-    assert evaluator._last_batch_grounded is True
+    assert calls == [("quota-key", False), ("backup-key", False)]
+    assert evaluator._last_batch_grounded is False
     assert len(by_index) == 5
 
 
@@ -1071,7 +1194,7 @@ def test_live_gemini_evaluator_uses_declared_response_schema(monkeypatch):
 
     assert captured["model"] == "gemini-3.5-flash-lite"
     assert captured["schema"] is visibility_mod._LiveVisibilityResponse
-    assert captured["tools"] and getattr(captured["tools"][0], "google_search", None) is not None
+    assert not captured["tools"]
     assert payload["recommended_brands"] == ["Campus"]
 
 
@@ -1107,8 +1230,34 @@ def test_diagnostics_competitor_summary_and_valid_jsonld_patch():
     assert patch["additionalProperty"][0]["value"] == "Memory foam insole"
 
 
-def test_model_only_visibility_does_not_create_competitor_or_root_cause_claims():
-    q = IntentQuery(id=uuid.uuid4(), query_text="cushioned running shoes", intent_type="comfort")
+def test_diagnostics_keeps_grounded_competitors_when_answer_has_no_citations():
+    q = IntentQuery(id=uuid.uuid4(), query_text="cushioned running shoes", intent_type=IntentType.COMFORT)
+    v = AIVisibilityRecord(
+        query_id=q.id,
+        brand_mentioned=False,
+        evaluator="grounded:gemini-3.5-flash-lite",
+        llm_output_snippet="Search-grounded answer recommends Nike and Asics.",
+        competitors_mentioned=["Nike", "Asics"],
+        omission_reason="Published cushioning details influenced the answer.",
+        cited_urls=[],
+    )
+    ev = EvidenceRecord(
+        id=uuid.uuid4(),
+        source_type="official",
+        product_name="City-Ride",
+        source_url="https://www.campusshoes.com/products/city-ride",
+        structured_gaps=["cushioning_spec"],
+    )
+
+    [action] = diagnose([q], [v], [ev])
+
+    assert "evaluated answers also named competitors (Nike, Asics)" in action.competitor_gap_summary
+    assert "Published cushioning details influenced the answer" in action.competitor_gap_summary
+    assert "[Cited:" not in action.competitor_gap_summary
+
+
+def test_model_only_visibility_is_used_with_explicit_preview_provenance():
+    q = IntentQuery(id=uuid.uuid4(), query_text="cushioning technology for running shoes", intent_type="comfort")
     result = AIVisibilityRecord(
         query_id=q.id,
         brand_mentioned=False,
@@ -1128,11 +1277,76 @@ def test_model_only_visibility_does_not_create_competitor_or_root_cause_claims()
 
     [action] = diagnose([q], [result], [product])
 
-    assert "Page-level schema finding" in action.description
-    assert "cushioned running shoes" not in action.description
-    assert "Nike" not in action.competitor_gap_summary
-    assert "Asics" not in action.competitor_gap_summary
-    assert "model-only" not in action.competitor_gap_summary.lower()
+    assert "AI recommendation omission" in action.description
+    assert "cushioning technology for running shoes" in action.competitor_gap_summary
+    assert "Nike" in action.competitor_gap_summary
+    assert "Asics" in action.competitor_gap_summary
+    assert "AI recommendation omission" in action.competitor_gap_summary
+
+
+def test_diagnostics_consolidates_shared_gaps_and_reports_catalog_limit(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    monkeypatch.setenv("GEMINI_API_KEYS", "")
+    from app.agents.diagnostics import diagnose
+
+    products = [
+        EvidenceRecord(id=uuid.uuid4(), source_type="official", product_name=name,
+            source_url=f"https://shop.example/products/{idx}", price=Decimal("2999"),
+            structured_gaps=["material", "warranty"],
+            schema_audit_labels={"material": "Material: Present in text, missing from JSON-LD schema", "warranty": "Missing warranty"},
+            extracted_specs={"material": "mesh"})
+        for idx, name in enumerate(("Runner A", "Runner B"))
+    ]
+    actions = diagnose([], [], products, discovery_diagnostics={
+        "sitemap": {"status": "success", "candidate_urls": 3},
+        "static_crawl": {"status": "partial", "candidate_urls_deferred": 4},
+    }, product_target=8)
+    root_actions = [item for item in actions if "Store-wide template root cause" in item.description]
+    coverage = [item for item in actions if "[Catalog coverage]" in item.description]
+    causes = [item.root_cause for item in actions]
+    assert len(causes) == len(set(causes))  # one fix per cause
+    assert {"markup gap", "content gap", "catalog gap"} <= set(causes)
+    assert all("Runner A, Runner B" in item.description for item in root_actions)
+    assert len(coverage) == 1
+
+
+def test_expected_spec_status_uses_visible_page_text_not_hydration_only():
+    hydration = b'''<html><script id="__NEXT_DATA__" type="application/json">
+    {"props":{"pageProps":{"product":{"name":"Trail Running Shoe","material":"leather",
+    "offers":{"price":"2999","priceCurrency":"INR"}}}}}</script>
+    <body><h1>Trail Running Shoe</h1></body></html>'''
+    visible = b'''<html><script id="__NEXT_DATA__" type="application/json">
+    {"props":{"pageProps":{"product":{"name":"Trail Running Shoe","material":"leather",
+    "offers":{"price":"2999","priceCurrency":"INR"}}}}}</script>
+    <body><h1>Trail Running Shoe</h1><p>Material: leather upper</p></body></html>'''
+    brand = resolve_brand("Campus", "https://www.campusshoes.com")
+    absent = extract_product("https://www.campusshoes.com/products/trail-running-shoe", hydration, brand, ["material"])
+    present = extract_product("https://www.campusshoes.com/products/trail-running-shoe", visible, brand, ["material"])
+    assert absent is not None and present is not None
+    assert absent.schema_audit_labels["material"] == "Missing material"
+    assert present.schema_audit_labels["material"] == "Material: Present in text, missing from JSON-LD schema"
+
+
+def test_status_telemetry_prefers_sitemap_candidate_url_count():
+    from types import SimpleNamespace
+    from app.api.investigations import _build_audit_stages
+    from app.models import InvestigationStatus
+
+    investigation = SimpleNamespace(
+        discovery_diagnostics={
+            "sitemap": {"status": "success", "candidate_urls": 23, "urls_found": 4},
+            "static_crawl": {"product_pages_attempted": 2},
+        },
+        intent_queries=[],
+        evidence_records=[],
+        diagnostic_actions=[],
+        visibility_records=[],
+        status=InvestigationStatus.PARTIAL,
+        error_message=None,
+        brand_name="Example",
+    )
+    stages = _build_audit_stages(investigation)
+    assert stages[0].counts["pages_discovered"] == 23
 
 
 def test_diagnostics_maps_specific_omitted_queries_by_attribute():
@@ -1206,26 +1420,21 @@ def test_diagnostics_maps_specific_omitted_queries_by_attribute():
         category="wireless headphones",
         expected_attributes=["battery_life", "noise_cancellation"],
     )
-    by_product = {a.linked_evidence_id: a for a in actions}
-
-    battery_action = by_product[battery_gap_hp.id]
-    assert "Grounded omission signal / schema opportunity" in battery_action.description
-    assert "best wireless headphones with long battery life under ₹10,000 in India" in battery_action.description
-    assert "Grounded omission signal" in battery_action.competitor_gap_summary
-    assert "Assortment / Price-Tier Mismatch" in battery_action.competitor_gap_summary
-    assert "best wireless headphones under ₹1,500 in India" in battery_action.competitor_gap_summary
-    assert "Side-by-side: Target omitted [battery_life]" in battery_action.competitor_gap_summary
-    assert "Winning competitors (Sony) published battery life" in battery_action.competitor_gap_summary
-    assert "https://www.amazon.in/dp/sony-xm5" in battery_action.competitor_gap_summary
-    assert "noise cancellation" not in battery_action.description
-    patch_battery = json.loads(battery_action.jsonld_patch)
+    by_cause = {a.root_cause: a for a in actions}
+    content_action = by_cause["content gap"]
+    catalog_action = by_cause["catalog gap"]
+    assert "AI recommendation omission" in content_action.description
+    assert str(battery_gap_hp.id) in content_action.affected_product_ids
+    assert str(anc_gap_hp.id) in content_action.affected_product_ids
+    assert "Catalog / Price-Tier / Assortment Mismatch" in catalog_action.description
+    assert "best wireless headphones under ₹1,500 in India" in catalog_action.description
+    assert "Sony" in (content_action.competitor_gap_summary or "")
+    assert "https://www.amazon.in/dp/sony-xm5" in (content_action.competitor_gap_summary or "")
+    assert str(battery_q.id) in content_action.affected_query_ids
+    assert str(anc_q.id) in content_action.affected_query_ids
+    patch_battery = json.loads(content_action.jsonld_patch)
     assert patch_battery["@type"] == "Product"
     assert any(p["value"] == "Hybrid ANC" for p in patch_battery["additionalProperty"])
-
-    anc_action = by_product[anc_gap_hp.id]
-    assert "best active noise cancellation headphones for travel" in anc_action.description
-    assert "best active noise cancellation headphones for travel" in anc_action.competitor_gap_summary
-    assert "battery life" not in anc_action.description
 
 
 def test_fetcher_ssrf_browser_request_guard():
@@ -1307,10 +1516,10 @@ def test_price_harmonization_ranks_first():
 
     official = record("official", "2999", ["price", "material"])
     actions = diagnose([query], [seen], [official, record("marketplace", "2499", [])])
-    assert [a.action_type.value for a in actions] == ["price_harmonization", "schema_patch"]
-    assert all(a.linked_evidence_id == official.id for a in actions)
-    assert "Visibility was not used to infer impact" in actions[1].description
+    assert actions[0].action_type.value == "price_harmonization"
+    assert actions[0].root_cause == "off-site gap"
+    assert {"off-site gap", "markup gap", "content gap"} <= {a.root_cause for a in actions}
+    assert all(a.trade_off and a.follow_up_measure for a in actions)
     seen.brand_mentioned = True
     remaining = diagnose([query], [seen], [official])
-    assert len(remaining) == 1
-    assert "Page-level schema finding" in remaining[0].description
+    assert {a.root_cause for a in remaining} == {"markup gap", "content gap"}

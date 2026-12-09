@@ -1,66 +1,185 @@
 import { useEffect, useState } from 'react'
-import { titleCase } from '../format.js'
-import { describeError } from '../lib/insights.js'
+import { formatDateTime, titleCase } from '../format.js'
+import { classifyVisibility, describeError } from '../lib/insights.js'
 import Spinner from './Spinner.jsx'
 import { Badge, primaryButton, secondaryButton } from './ui.jsx'
 
-const STEPS = [
+const STAGE_DEFS = [
   {
-    title: 'Preparing shopper questions',
-    runningNote: 'Building everyday shopper questions for this product category.',
-    waitingNote: 'Waiting to start.',
+    key: 'agent_1_queries',
+    title: 'Agent 1 · Shopper Questions',
+    description: 'Generating unbranded shopper questions and price tiers from your URL, category, and brand.',
   },
   {
-    title: 'Finding product pages',
-    runningNote: 'Locating official product pages from the store and public listings.',
-    waitingNote: 'Queued after shopper questions.',
+    key: 'agent_2_visibility',
+    title: 'Agent 2 · AI Visibility',
+    description: 'Evaluating how AI assistants recommend brands across your shopper questions.',
   },
   {
-    title: 'Checking product information',
-    runningNote: 'Comparing visible page details against structured product information.',
-    waitingNote: 'Queued after product pages are found.',
+    key: 'agent_3_evidence',
+    title: 'Agent 3 · Storefront & Winner Evidence',
+    description: 'Inspecting your product pages, collection pages, and competitor evidence.',
   },
   {
-    title: 'Preparing recommendations',
-    runningNote: 'Checking what Gemini can answer and organizing your top fixes.',
-    waitingNote: 'Finalizing report summary.',
+    key: 'agent_4_diagnosis',
+    title: 'Agent 4 · Root Cause Diagnosis',
+    description: 'Combining queries, visibility omissions, and page evidence into prioritized fixes.',
+  },
+  {
+    key: 'report',
+    title: 'Report Assembly',
+    description: 'Preparing your clean interactive report, comparisons, and PDF export.',
   },
 ]
 
-function StepIcon({ state }) {
-  if (state === 'done') {
-    return (
-      <span className="flex size-7 shrink-0 items-center justify-center rounded-full bg-emerald-100 text-xs font-bold text-emerald-700">
-        ✓
-      </span>
-    )
-  }
-  if (state === 'active') {
-    return (
-      <span className="flex size-7 shrink-0 items-center justify-center rounded-full bg-indigo-50 text-indigo-600 ring-1 ring-indigo-200">
-        <Spinner className="size-4" />
-      </span>
-    )
-  }
-  if (state === 'partial' || state === 'unavailable') {
-    return (
-      <span className="flex size-7 shrink-0 items-center justify-center rounded-full bg-amber-100 text-xs font-bold text-amber-800">
-        !
-      </span>
-    )
-  }
+const STATUS_BADGES = {
+  Completed: ['Completed', 'emerald', '✓'],
+  'Partially Completed': ['Partially Completed', 'amber', '!'],
+  'In Progress': ['In Progress', 'violet', '•'],
+  Pending: ['Pending', 'slate', '·'],
+  Skipped: ['Skipped', 'slate', '–'],
+  Failed: ['Failed', 'rose', '✕'],
+}
+
+function StageBadge({ status }) {
+  const [label, tone, symbol] = STATUS_BADGES[status] ?? STATUS_BADGES.Pending
   return (
-    <span className="flex size-7 shrink-0 items-center justify-center rounded-full bg-slate-100 text-xs font-semibold text-slate-400">
-      ·
-    </span>
+    <Badge tone={tone}>
+      {status === 'In Progress' ? (
+        <Spinner className="size-3" />
+      ) : (
+        <span aria-hidden="true">{symbol}</span>
+      )}
+      <span>{label}</span>
+    </Badge>
   )
+}
+
+function deriveCompletedStages(dashboard) {
+  const inv = dashboard?.investigation ?? {}
+  const diag = inv.discovery_diagnostics ?? {}
+  const products = dashboard?.agent_3_evidence ?? []
+  const intents = dashboard?.agent_1_intents ?? []
+  const records = dashboard?.agent_2_visibility?.records ?? []
+  const actions = dashboard?.agent_4_actions ?? []
+  const vis = classifyVisibility(dashboard, inv.brand_name)
+
+  const urlsFound =
+    diag.sitemap?.urls_found ?? diag.rendered_crawl?.links_found ?? diag.static_crawl?.product_pages_attempted ?? null
+  const pagesDiscovered = urlsFound ?? products.length
+  const pagesInspected = products.length
+  const missingFieldsTotal = products.reduce((sum, p) => sum + (p.structured_gaps?.length ?? 0), 0)
+  const detectedFieldsTotal = products.reduce((sum, p) => {
+    let count = Object.keys(p.extracted_specs ?? {}).length
+    if (p.price != null) count += 1
+    if (p.material) count += 1
+    if (p.cushioning_spec) count += 1
+    return sum + count
+  }, 0)
+
+  const queryStatus = intents.length > 0 ? 'Completed' : inv.status === 'failed' ? 'Failed' : 'Partially Completed'
+  const visibilityStatus =
+    vis.mode === 'grounded' || vis.mode === 'ai_recommendations'
+      ? 'Completed'
+      : records.length === 0 && inv.status === 'failed'
+        ? 'Failed'
+        : 'Skipped'
+  const evidenceStatus =
+    pagesInspected > 0
+      ? diag.robots?.status === 'blocked'
+        ? 'Partially Completed'
+        : 'Completed'
+      : inv.status === 'failed'
+        ? 'Failed'
+        : 'Partially Completed'
+  const diagnosisStatus =
+    actions.length > 0 ? 'Completed' : inv.status === 'failed' ? 'Failed' : 'Partially Completed'
+
+  const reportStatus =
+    inv.status === 'completed'
+      ? 'Completed'
+      : inv.status === 'partial'
+        ? 'Partially Completed'
+        : inv.status === 'failed'
+          ? 'Failed'
+          : 'In Progress'
+
+  const stages = [
+    {
+      ...STAGE_DEFS[0],
+      status: queryStatus,
+      metrics: [
+        `Shopper queries generated: ${intents.length}`,
+        `Brand: ${inv.brand_name || 'Verified'}`,
+        `Category: ${inv.category || 'General'}`,
+      ],
+    },
+    {
+      ...STAGE_DEFS[1],
+      status: visibilityStatus,
+      metrics: [
+        `AI provider: ${records[0]?.evaluator || 'Not configured'}`,
+        `Evaluated answers: ${records.length}`,
+        vis.mode === 'grounded'
+          ? `Mode: Live search (${vis.searchGroundedCount})`
+          : vis.mode === 'ai_recommendations'
+            ? `Mode: AI recommendations (${vis.modelOnlyCount})`
+            : 'Visibility not measured for this run',
+      ],
+    },
+    {
+      ...STAGE_DEFS[2],
+      status: evidenceStatus,
+      metrics: [
+        `Pages discovered: ${pagesDiscovered}`,
+        `Pages inspected: ${pagesInspected}`,
+        `Missing attributes checked: ${missingFieldsTotal}`,
+      ],
+    },
+    {
+      ...STAGE_DEFS[3],
+      status: diagnosisStatus,
+      metrics: [
+        `Prioritized fixes: ${actions.length}`,
+        `Facts detected on pages: ${detectedFieldsTotal}`,
+        `Inputs combined: Queries + Visibility + Evidence`,
+      ],
+    },
+    {
+      ...STAGE_DEFS[4],
+      status: reportStatus,
+      metrics: [
+        `Products audited: ${products.length}`,
+        `Actions ready: ${actions.length}`,
+        `Report status: ${inv.status}`,
+      ],
+    },
+  ]
+
+  const completedCount = stages.filter((s) =>
+    ['Completed', 'Partially Completed'].includes(s.status),
+  ).length
+  const failedCount = stages.filter((s) => s.status === 'Failed').length
+  const pct = Math.round((completedCount / stages.length) * 100)
+
+  return {
+    stages,
+    pagesDiscovered,
+    pagesInspected,
+    completedCount,
+    failedCount,
+    pct,
+  }
 }
 
 export default function AuditProgressView({
   auditMeta,
-  phase, // running | loading | error
+  phase, // running | loading | ready | error
+  completedDashboard = null,
+  liveStatus = null,
   error,
   recoverableId,
+  onViewReport,
   onOpenSaved,
   onOpenHistory,
   onBackToNew,
@@ -68,150 +187,254 @@ export default function AuditProgressView({
   const [elapsedSec, setElapsedSec] = useState(0)
 
   useEffect(() => {
-    if (phase === 'error') return undefined
+    if (phase === 'error' || phase === 'ready') return undefined
     setElapsedSec(0)
     const timer = window.setInterval(() => {
       setElapsedSec((prev) => prev + 1)
     }, 1000)
     return () => window.clearInterval(timer)
-  }, [phase, auditMeta?.brandName, auditMeta?.category])
+  }, [phase, auditMeta?.brandName, auditMeta?.category, auditMeta?.targetUrl])
 
-  // Honest stage pacing while the single synchronous POST /api/investigations runs.
-  const activeIndex = phase === 'loading'
-    ? 3
-    : elapsedSec < 4
-      ? 0
-      : elapsedSec < 12
-        ? 1
-        : elapsedSec < 24
-          ? 2
-          : 3
+  // Honest stage-based status while the synchronous backend request runs:
+  // never simulate completed tasks or arbitrary percentage increments before backend confirmation.
+  const isComplete = phase === 'ready' && completedDashboard
+  const derived = isComplete ? deriveCompletedStages(completedDashboard) : null
+
+  const liveStages = Array.isArray(liveStatus?.stages) ? liveStatus.stages : null
+  const liveCompletedCount = liveStages ? liveStages.filter((s) => s.status === 'completed').length : 0
+  const runningStagePct = phase === 'loading' ? 85 : liveStages ? Math.min(85, Math.round((liveCompletedCount / 5) * 100)) : 12
+  const displayPct = isComplete ? derived.pct : phase === 'error' ? 0 : runningStagePct
 
   const errCopy = error ? describeError(error) : null
   const isRecoverable = Boolean(recoverableId)
-  const isTimeout = error?.code === 'client_timeout'
+
+  const overallBadge = isComplete
+    ? completedDashboard.investigation.status === 'completed'
+      ? ['Completed', 'emerald']
+      : ['Partially Completed', 'amber']
+    : phase === 'error'
+      ? [isRecoverable ? 'Partially Completed' : 'Failed', isRecoverable ? 'amber' : 'rose']
+      : ['In Progress', 'violet']
 
   return (
-    <div className="animate-fade-in-up mx-auto max-w-2xl py-6 sm:py-10">
-      <div className="overflow-hidden rounded-3xl border border-slate-200/90 bg-white shadow-sm">
-        <div className="border-b border-slate-100 bg-slate-50/70 px-6 py-5 sm:px-8">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <p className="text-xs font-bold tracking-widest text-indigo-600 uppercase">
-              {auditMeta?.brandName || 'Store'} · {titleCase(auditMeta?.category || 'Audit')}
-            </p>
-            {phase === 'error' ? (
-              <Badge tone={isRecoverable ? 'amber' : 'rose'}>
-                {isRecoverable ? 'Partial results saved' : 'Audit paused'}
-              </Badge>
-            ) : (
-              <Badge tone="indigo">
-                {phase === 'loading' ? 'Opening report' : `Running · ${elapsedSec}s`}
-              </Badge>
+    <div className="animate-fade-in-up mx-auto max-w-3xl space-y-6 py-4 sm:py-8">
+      {/* 7.1 Page Heading & Metadata */}
+      <div className="overflow-hidden rounded-2xl border border-[#E2E8F0] bg-white shadow-xs dark:border-[#334155] dark:bg-[#151E30]">
+        <div className="border-b border-[#E2E8F0] bg-[#EEF2F8]/60 px-6 py-5 sm:px-7 dark:border-[#334155] dark:bg-[#101827]/70">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <Badge tone={overallBadge[1]}>{overallBadge[0]}</Badge>
+            {!isComplete && phase !== 'error' && (
+              <span className="font-mono text-xs font-semibold text-[#64748B] dark:text-[#94A3B8]">
+                Elapsed: {elapsedSec}s
+              </span>
             )}
           </div>
-          <h2 className="mt-2 text-2xl font-extrabold tracking-tight text-slate-900">
-            {phase === 'error'
-              ? errCopy.title
-              : phase === 'loading'
-                ? 'Loading your finished report'
-                : 'Reviewing your store and AI answers'}
-          </h2>
-          <p className="mt-1.5 text-sm text-slate-600">
-            {phase === 'error'
-              ? [errCopy.message, ...errCopy.hints].join(' ')
-              : elapsedSec >= 25 && phase === 'running'
-                ? 'Checking product pages and Gemini responses can take up to 45 seconds. Hang tight—your report is nearly ready.'
-                : 'Each step runs in order. If a page or live search check is unavailable, we will explain it plainly in your report.'}
+          <h1 className="mt-2.5 text-2xl font-extrabold tracking-tight text-[#172033] sm:text-3xl dark:text-[#F8FAFC]">
+            {isComplete ? 'Your GEO audit is ready' : phase === 'error' ? errCopy.title : 'Analyzing your website'}
+          </h1>
+          <p className="mt-1.5 text-sm leading-relaxed text-[#64748B] dark:text-[#94A3B8]">
+            {isComplete
+              ? 'Your website analysis is complete. Explore the findings and recommended improvements.'
+              : phase === 'error'
+                ? [errCopy.message, ...errCopy.hints].join(' ')
+                : 'We are inspecting your website, evaluating structured product information and assessing brand visibility across AI-generated responses.'}
           </p>
+
+          <dl className="mt-4 grid gap-3 rounded-xl border border-[#E2E8F0] bg-white p-3.5 text-xs sm:grid-cols-2 lg:grid-cols-4 dark:border-[#334155] dark:bg-[#151E30]">
+            <div>
+              <dt className="font-semibold text-[#64748B] dark:text-[#94A3B8]">Website URL</dt>
+              <dd className="mt-0.5 truncate font-semibold text-[#172033] dark:text-[#F8FAFC]">
+                {completedDashboard?.investigation?.target_url || auditMeta?.targetUrl || 'Official store'}
+              </dd>
+            </div>
+            <div>
+              <dt className="font-semibold text-[#64748B] dark:text-[#94A3B8]">Identified brand</dt>
+              <dd className="mt-0.5 font-semibold text-[#172033] dark:text-[#F8FAFC]">
+                {completedDashboard?.investigation?.brand_name || auditMeta?.brandName || 'Detecting…'}
+              </dd>
+            </div>
+            <div>
+              <dt className="font-semibold text-[#64748B] dark:text-[#94A3B8]">Category</dt>
+              <dd className="mt-0.5 font-semibold text-[#172033] dark:text-[#F8FAFC]">
+                {titleCase(completedDashboard?.investigation?.category || auditMeta?.category || 'General')}
+              </dd>
+            </div>
+            <div>
+              <dt className="font-semibold text-[#64748B] dark:text-[#94A3B8]">
+                {completedDashboard?.investigation?.id ? 'Audit ID' : 'Started'}
+              </dt>
+              <dd className="mt-0.5 truncate font-mono text-[#172033] dark:text-[#F8FAFC]">
+                {completedDashboard?.investigation?.id ||
+                  (auditMeta?.startedAt ? formatDateTime(auditMeta.startedAt) : 'Just now')}
+              </dd>
+            </div>
+          </dl>
         </div>
 
-        <ol className="divide-y divide-slate-100 px-6 py-2 sm:px-8" aria-live="polite">
-          {STEPS.map((step, index) => {
-            let state = 'pending'
-            let caption = step.waitingNote
+        {/* 7.2 Overall Progress Indicator */}
+        <div className="space-y-4 px-6 py-5 sm:px-7">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <p className="text-xs font-bold tracking-wider text-[#64748B] uppercase dark:text-[#94A3B8]">
+                {isComplete ? 'Audit Stage Summary' : 'Stage-based progress'}
+              </p>
+              <p className="mt-0.5 text-sm font-semibold text-[#172033] dark:text-[#F8FAFC]">
+                {isComplete
+                  ? `${derived.completedCount} of 5 stages processed`
+                  : phase === 'error'
+                    ? 'Audit interrupted'
+                    : phase === 'loading'
+                      ? 'Current stage: Report Generation'
+                      : 'Running backend audit pipeline (stage-based progress)'}
+              </p>
+            </div>
+            <span className="text-2xl font-extrabold tabular-nums text-[#7C3AED] dark:text-[#8B5CF6]">
+              {displayPct}%
+            </span>
+          </div>
 
-            if (phase === 'error') {
-              if (isRecoverable && index < 3) {
-                state = 'done'
-                caption = 'Completed before the audit paused.'
-              } else if (isRecoverable && index === 3) {
-                state = 'partial'
-                caption = 'Paused here — saved findings from earlier steps are ready to view.'
-              } else if (isTimeout && index === 3) {
-                state = 'partial'
-                caption = 'Timed out waiting for the final response; the server may still finish saving it.'
-              } else if (index === activeIndex) {
-                state = 'unavailable'
-                caption = 'Could not finish this step.'
-              } else if (index < activeIndex) {
-                state = 'done'
-                caption = 'Completed.'
+          <div className="h-2.5 w-full overflow-hidden rounded-full bg-[#EEF2F8] dark:bg-[#1B263A]" aria-hidden="true">
+            <div
+              className={`h-full rounded-full transition-all duration-500 ${
+                phase === 'error'
+                  ? 'bg-[#EF4444]'
+                  : isComplete
+                    ? 'bg-[#10B981]'
+                    : 'bg-gradient-to-r from-[#7C3AED] to-[#6366F1]'
+              }`}
+              style={{ width: `${Math.max(displayPct, 8)}%` }}
+            />
+          </div>
+
+          <div className="grid grid-cols-2 gap-3 text-xs sm:grid-cols-4">
+            <div className="rounded-xl border border-[#E2E8F0] bg-[#F4F6FB] p-3 dark:border-[#334155] dark:bg-[#101827]">
+              <p className="text-[#64748B] dark:text-[#94A3B8]">Pages discovered</p>
+              <p className="mt-1 text-base font-bold tabular-nums text-[#172033] dark:text-[#F8FAFC]">
+                {isComplete ? derived.pagesDiscovered : 'Pending'}
+              </p>
+            </div>
+            <div className="rounded-xl border border-[#E2E8F0] bg-[#F4F6FB] p-3 dark:border-[#334155] dark:bg-[#101827]">
+              <p className="text-[#64748B] dark:text-[#94A3B8]">Pages inspected</p>
+              <p className="mt-1 text-base font-bold tabular-nums text-[#172033] dark:text-[#F8FAFC]">
+                {isComplete ? derived.pagesInspected : 'Pending'}
+              </p>
+            </div>
+            <div className="rounded-xl border border-[#E2E8F0] bg-[#F4F6FB] p-3 dark:border-[#334155] dark:bg-[#101827]">
+              <p className="text-[#64748B] dark:text-[#94A3B8]">Stages completed</p>
+              <p className="mt-1 text-base font-bold tabular-nums text-[#059669] dark:text-[#10B981]">
+                {isComplete ? derived.completedCount : phase === 'loading' ? 4 : 0} / 5
+              </p>
+            </div>
+            <div className="rounded-xl border border-[#E2E8F0] bg-[#F4F6FB] p-3 dark:border-[#334155] dark:bg-[#101827]">
+              <p className="text-[#64748B] dark:text-[#94A3B8]">Failed stages</p>
+              <p className="mt-1 text-base font-bold tabular-nums text-[#172033] dark:text-[#F8FAFC]">
+                {isComplete ? derived.failedCount : phase === 'error' ? 1 : 0}
+              </p>
+            </div>
+          </div>
+
+          {isComplete && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-emerald-50/70 p-4 dark:border-[#10B981]/30 dark:bg-[#10B981]/10">
+              <p className="text-sm font-semibold text-[#172033] dark:text-[#F8FAFC]">
+                Report is ready to inspect.
+              </p>
+              <button
+                type="button"
+                onClick={onViewReport}
+                className={primaryButton}
+              >
+                View Audit Report
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* 7.3 Five-Stage Audit Workflow Visualization */}
+      <section
+        aria-label="Audit workflow stages"
+        className="rounded-2xl border border-[#E2E8F0] bg-white p-6 shadow-xs sm:p-7 dark:border-[#334155] dark:bg-[#151E30]"
+      >
+        <h2 className="text-base font-bold text-[#172033] dark:text-[#F8FAFC]">
+          Audit Workflow Progress
+        </h2>
+        <ol className="mt-4 space-y-4" aria-live="polite">
+          {(isComplete ? derived.stages : STAGE_DEFS).map((stage, index) => {
+            let status = stage.status
+            let metrics = stage.metrics
+
+            if (!isComplete) {
+              if (phase === 'error') {
+                if (isRecoverable && index < 3) status = 'Completed'
+                else if (isRecoverable && index === 3) status = 'Partially Completed'
+                else if (index === 0) status = 'Failed'
+                else status = 'Skipped'
+              } else if (phase === 'loading') {
+                status = index < 4 ? 'Completed' : 'In Progress'
+              } else if (index === 0) {
+                status = 'In Progress'
               } else {
-                state = 'unavailable'
-                caption = 'Not reached.'
+                status = 'Pending'
               }
-            } else if (phase === 'loading') {
-              state = 'done'
-              caption = index === 3 ? 'Finalizing your report view…' : 'Completed.'
-            } else if (index < activeIndex) {
-              state = 'done'
-              caption = 'Completed.'
-            } else if (index === activeIndex) {
-              state = 'active'
-              caption = step.runningNote
+              metrics = null
             }
 
             return (
-              <li key={step.title} className="flex items-start gap-4 py-4">
-                <StepIcon state={state} />
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <p
-                      className={`text-sm font-semibold ${
-                        state === 'pending' ? 'text-slate-400' : 'text-slate-900'
-                      }`}
-                    >
-                      {index + 1}. {step.title}
+              <li
+                key={stage.key}
+                className="rounded-2xl border border-[#E2E8F0] bg-[#F4F6FB]/70 p-4 dark:border-[#334155] dark:bg-[#101827]/70"
+              >
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div>
+                    <p className="text-sm font-bold text-[#172033] dark:text-[#F8FAFC]">
+                      Stage {index + 1} – {stage.title}
                     </p>
-                    {state === 'partial' && <Badge tone="amber">Partial</Badge>}
-                    {state === 'unavailable' && <Badge tone="slate">Unavailable</Badge>}
+                    <p className="mt-1 text-xs text-[#64748B] dark:text-[#94A3B8]">
+                      {stage.description}
+                    </p>
                   </div>
-                  <p className="mt-0.5 text-xs leading-5 text-slate-500">{caption}</p>
+                  <StageBadge status={status} />
                 </div>
+
+                {metrics && (
+                  <ul className="mt-3 flex flex-wrap gap-2 border-t border-[#E2E8F0] pt-3 text-xs text-[#64748B] dark:border-[#334155] dark:text-[#94A3B8]">
+                    {metrics.map((line) => (
+                      <li
+                        key={line}
+                        className="rounded-lg bg-white px-2.5 py-1 font-medium text-[#172033] ring-1 ring-[#E2E8F0] dark:bg-[#151E30] dark:text-[#F8FAFC] dark:ring-[#334155]"
+                      >
+                        {line}
+                      </li>
+                    ))}
+                  </ul>
+                )}
               </li>
             )
           })}
         </ol>
 
         {phase === 'error' && (
-          <div className="border-t border-slate-100 bg-slate-50/70 px-6 py-5 sm:px-8">
-            {errCopy.reference && (
-              <p className="mb-3 text-xs text-slate-500">
-                Reference ID: <span className="font-mono">{errCopy.reference}</span>
-              </p>
-            )}
-            <div className="flex flex-wrap items-center gap-3">
-              {recoverableId && (
-                <button
-                  type="button"
-                  onClick={() => onOpenSaved(recoverableId)}
-                  className={primaryButton}
-                >
-                  {error?.details?.investigation_id ? 'View saved results' : 'Retry loading report'}
-                </button>
-              )}
-              <button type="button" onClick={onBackToNew} className={secondaryButton}>
-                Start another audit
+          <div className="mt-6 flex flex-wrap items-center gap-3 border-t border-[#E2E8F0] pt-5 dark:border-[#334155]">
+            {recoverableId && (
+              <button
+                type="button"
+                onClick={() => onOpenSaved(recoverableId)}
+                className={primaryButton}
+              >
+                {error?.details?.investigation_id ? 'View saved results' : 'Retry loading report'}
               </button>
-              {onOpenHistory && (
-                <button type="button" onClick={onOpenHistory} className={secondaryButton}>
-                  Open audit history
-                </button>
-              )}
-            </div>
+            )}
+            <button type="button" onClick={onBackToNew} className={secondaryButton}>
+              Start another audit
+            </button>
+            {onOpenHistory && (
+              <button type="button" onClick={onOpenHistory} className={secondaryButton}>
+                Open audit history
+              </button>
+            )}
           </div>
         )}
-      </div>
+      </section>
     </div>
   )
 }
